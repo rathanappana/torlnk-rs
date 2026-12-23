@@ -1,6 +1,6 @@
 # torlink → Rust: SEARCH SOURCES porting spec
 
-Source of truth: `/home/rathan/Personal/torlink/src` (TS). Everything below is copied or derived line-by-line.
+Source of truth: the Node torlink `src/` folder (TS). Everything below is copied or derived line-by-line.
 Conventions: "JS `Number(x) || 0`" means: parse as JS number (empty string → 0, non-numeric → NaN → 0).
 `encodeURIComponent` (EURI) leaves `A-Z a-z 0-9 - _ . ! ~ * ' ( )` unescaped, everything else UTF-8 percent-encoded (space → `%20`).
 `URLSearchParams` (USP) encoding = application/x-www-form-urlencoded: leaves `A-Z a-z 0-9 * - . _`, space → `+`, everything else percent-encoded. **These two differ; keep which one each source uses.**

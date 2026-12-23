@@ -31,6 +31,16 @@ Pick one. All of them give you the same `torlnk` command.
    mv torlnk-* ~/.local/bin/torlnk
    ```
 
+To check the file before you run it (optional):
+
+```sh
+sha256sum -c torlnk-x86_64-unknown-linux-gnu.sha256
+gh attestation verify torlnk-x86_64-unknown-linux-gnu --repo rathanappana/torlnk-rs
+```
+
+The first line catches a damaged download. The second proves that
+GitHub's release workflow built the file from this repository.
+
 `torlnk update` keeps this kind of install up to date.
 
 **With Rust** (1.89 or newer)

@@ -3,6 +3,11 @@ name: release
 # Push a tag like v0.2.0 (matching Cargo.toml's version) to publish a release
 # with one raw binary per platform plus its .sha256. `torlnk update` downloads
 # both by name and refuses a binary that does not match.
+#
+# Each binary also gets a signed build provenance attestation, which proves it
+# was built by this workflow from this repository:
+#   gh attestation verify torlnk-<target> --repo <owner>/<repo>
+# Actions are pinned to commit SHAs, and no third-party action runs here.
 on:
   push:
     tags: ["v*"]
@@ -23,11 +28,18 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: macos-latest, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          targets: ${{ matrix.target }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag must point at a commit on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - name: Tag must match Cargo.toml version
         shell: bash
         run: |
@@ -40,7 +52,10 @@ jobs:
           name="torlnk-${{ matrix.target }}"
           cp "target/${{ matrix.target }}/release/torlnk" "$name"
           if command -v sha256sum >/dev/null; then sha256sum "$name" > "$name.sha256"; else shasum -a 256 "$name" > "$name.sha256"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: torlnk-${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: torlnk-${{ matrix.target }}*
@@ -52,9 +67,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
+      - name: Checksums still match after the hand-over between jobs
+        run: for f in *.sha256; do sha256sum -c "$f"; done
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes torlnk-*

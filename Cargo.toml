@@ -28,5 +28,10 @@ ratatui = "0.30"
 sha2 = "0.10"
 
 [profile.release]
+# Integer overflow stops the program instead of wrapping silently.
+overflow-checks = true
 strip = true
 lto = "thin"
+
+[lints.rust]
+unsafe_code = "forbid"
