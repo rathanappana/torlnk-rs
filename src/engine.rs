@@ -6,9 +6,9 @@
 
 use crate::config;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent,
-    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
-    dht::DhtPersistenceConfig,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -162,13 +162,23 @@ impl Engine {
             trackers: (!trackers.is_empty()).then(|| trackers.to_vec()),
             ..Default::default()
         };
-        let handle =
-            tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
-                .await
-                .map_err(|_| "no peer sent the torrent's details within 5 minutes")??
-                .into_handle()
-                .ok_or("torrent was not added")?;
-        Ok(handle.info_hash().as_string())
+        let res = tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
+            .await
+            .map_err(|_| "no peer sent the torrent's details within 5 minutes")??;
+        let added = matches!(res, AddTorrentResponse::Added(..));
+        let hash = res
+            .into_handle()
+            .ok_or("torrent was not added")?
+            .info_hash()
+            .as_string();
+        if added {
+            // Counts as finishing in front of us even if it completes before the next tick.
+            self.incomplete
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hash.clone());
+        }
+        Ok(hash)
     }
 
     fn handle(&self, id: usize) -> Result<Arc<ManagedTorrent>, Error> {
@@ -223,8 +233,8 @@ impl Engine {
         save_history(&self.history_file, &h);
     }
 
-    /// History gets a torrent when it finishes in front of us: seen incomplete this run,
-    /// complete now. Seeds restored at startup never re-enter, so a forget sticks.
+    /// History gets a torrent when it finishes in front of us: added or seen downloading
+    /// this run, seeding now. Seeds restored at startup never re-enter, so a forget sticks.
     fn record_finished(&self, items: &[Item]) {
         let mut incomplete = self.incomplete.lock().unwrap_or_else(|e| e.into_inner());
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,13 +270,18 @@ impl Engine {
     }
 }
 
-/// Whether `i` finished in front of us: seen incomplete earlier this run, complete now.
+/// Whether `i` finished in front of us: added or seen downloading this run, seeding now.
+/// Judged on state, not bytes: while a restored seed is rechecked its byte count climbs
+/// from zero, and that must not put a forgotten seed back into history.
 fn finished_now(incomplete: &mut HashSet<String>, i: &Item) -> bool {
-    if i.total_bytes == 0 || i.done_bytes < i.total_bytes {
-        incomplete.insert(i.info_hash.clone());
-        return false;
+    match i.state {
+        State::Downloading => {
+            incomplete.insert(i.info_hash.clone());
+            false
+        }
+        State::Seeding => incomplete.remove(&i.info_hash),
+        _ => false,
     }
-    incomplete.remove(&i.info_hash)
 }
 
 /// Newest first, one entry per hash, at most HISTORY_CAP.
