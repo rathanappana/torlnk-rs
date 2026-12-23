@@ -101,9 +101,18 @@ enum Row {
     Recent(HistoryItem),
 }
 
+/// What a key asks of the engine. The loop runs it, so key handling and drawing need no engine.
+enum Cmd {
+    /// Magnets or .torrent paths; a folder of None means the default one.
+    Add(Vec<String>, Option<PathBuf>),
+    PauseOrResume(Item),
+    Cancel(Item),
+    Forget(HistoryItem),
+    ClearHistory,
+}
+
 struct App {
     cfg: Config,
-    engine: Arc<Engine>,
     section: usize,
     focus: Focus,
     query: String,
@@ -135,46 +144,55 @@ enum Note {
 }
 
 pub async fn run(engine: Engine, cfg: Config, add: Option<String>) -> std::io::Result<()> {
-    let mut app = App {
-        cfg,
-        engine: Arc::new(engine),
-        section: 0,
-        focus: Focus::Search,
-        query: String::new(),
-        searched: None,
-        results: vec![],
-        status: vec![],
-        answers: None,
-        marked: HashSet::new(),
-        hide_dead: false,
-        list: ListState::default(),
-        items: vec![],
-        history: vec![],
-        pending: vec![],
-        prompt: None,
-        help: false,
-        notice: String::new(),
-        notices: mpsc::unbounded_channel(),
-        quit: false,
-        restart_to: None,
-        engine_dir: PathBuf::new(),
-    };
-    app.engine_dir = app.cfg.download_dir.clone();
+    let mut engine = Arc::new(engine);
+    let mut app = App::new(cfg);
     if let Some(a) = add {
-        app.add(vec![a], None);
+        app.apply(&engine, Cmd::Add(vec![a], None));
         app.section = 5;
         app.focus = Focus::Content;
     }
     let mut term = ratatui::init();
-    let out = app.run(&mut term).await;
+    let out = app.run(&mut term, &mut engine).await;
     ratatui::restore();
-    app.engine.stop().await;
+    engine.stop().await;
     out
 }
 
 impl App {
-    async fn run(&mut self, term: &mut DefaultTerminal) -> std::io::Result<()> {
+    fn new(cfg: Config) -> Self {
+        Self {
+            engine_dir: cfg.download_dir.clone(),
+            cfg,
+            section: 0,
+            focus: Focus::Search,
+            query: String::new(),
+            searched: None,
+            results: vec![],
+            status: vec![],
+            answers: None,
+            marked: HashSet::new(),
+            hide_dead: false,
+            list: ListState::default(),
+            items: vec![],
+            history: vec![],
+            pending: vec![],
+            prompt: None,
+            help: false,
+            notice: String::new(),
+            notices: mpsc::unbounded_channel(),
+            quit: false,
+            restart_to: None,
+        }
+    }
+
+    async fn run(
+        &mut self,
+        term: &mut DefaultTerminal,
+        engine: &mut Arc<Engine>,
+    ) -> std::io::Result<()> {
         while !self.quit {
+            self.items = engine.items();
+            self.history = engine.history();
             self.tick();
             term.draw(|f| self.draw(f))?;
             // Blocking read, off the async workers; 250 ms keeps progress live.
@@ -185,14 +203,15 @@ impl App {
             })?;
             if let Some(Event::Key(k)) = ev
                 && k.kind != KeyEventKind::Release
+                && let Some(cmd) = self.key(k)
             {
-                self.key(k);
+                self.apply(engine, cmd);
             }
             if let Some(dir) = self.restart_to.take() {
                 self.notice = "Moving the default folder…".into();
                 term.draw(|f| self.draw(f))?;
-                self.engine.stop().await;
-                self.engine = match Engine::start(dir.clone()).await {
+                engine.stop().await;
+                *engine = match Engine::start(dir.clone()).await {
                     Ok(e) => {
                         self.notice = format!("Downloads now go to {}", dir.display());
                         Arc::new(e)
@@ -218,9 +237,8 @@ impl App {
         Ok(())
     }
 
+    /// Take in what background tasks sent since the last frame.
     fn tick(&mut self) {
-        self.items = self.engine.items();
-        self.history = self.engine.history();
         self.answers_in();
         // Rows come and go under the cursor; keep it on a real row.
         let len = self.len();
@@ -347,8 +365,53 @@ impl App {
         });
     }
 
+    /// Run what a key asked for. Engine calls go to tasks; their outcome comes back as a notice.
+    fn apply(&mut self, engine: &Arc<Engine>, cmd: Cmd) {
+        let engine = engine.clone();
+        match cmd {
+            Cmd::Add(magnets, dir) => self.add(engine, magnets, dir),
+            Cmd::PauseOrResume(i) => self.spawn(async move {
+                if i.state == State::Paused {
+                    engine.resume(i.id).await?;
+                    Ok(format!("Resumed {}", i.name))
+                } else {
+                    engine.pause(i.id).await?;
+                    Ok(format!("Paused {}", i.name))
+                }
+            }),
+            // An unfinished download's partial files go with it; a seed's files stay.
+            Cmd::Cancel(i) => self.spawn(async move {
+                // The row on screen is up to a tick old: decide on a fresh read, so a
+                // download that finished since then keeps its files.
+                let partial = engine
+                    .items()
+                    .iter()
+                    .find(|f| f.id == i.id && f.info_hash == i.info_hash)
+                    .is_some_and(|f| deletes_files(f, &engine.history()));
+                engine.remove(i.id, partial).await?;
+                Ok(format!(
+                    "{} {}",
+                    if partial {
+                        "Cancelled"
+                    } else {
+                        "Removed (files kept)"
+                    },
+                    i.name
+                ))
+            }),
+            Cmd::Forget(h) => {
+                engine.forget_history(&h.info_hash);
+                self.notice = format!("Removed {} from the list (files stay)", h.name);
+            }
+            Cmd::ClearHistory => {
+                engine.clear_history();
+                self.notice = "Cleared the recently downloaded list (files stay)".into();
+            }
+        }
+    }
+
     /// Queue magnets or .torrent paths. `dir` None means the default folder.
-    fn add(&mut self, magnets: Vec<String>, dir: Option<PathBuf>) {
+    fn add(&mut self, engine: Arc<Engine>, magnets: Vec<String>, dir: Option<PathBuf>) {
         for m in magnets {
             let Some(magnet) = parse_input(&m) else {
                 self.notice = "✗ not a magnet link, info hash or .torrent file".into();
@@ -365,7 +428,7 @@ impl App {
                 });
             self.pending.push(name.clone());
             let (engine, tx, dir, trackers) = (
-                self.engine.clone(),
+                engine.clone(),
                 self.notices.0.clone(),
                 dir.clone(),
                 self.cfg.trackers.clone(),
@@ -398,17 +461,17 @@ impl App {
         }
     }
 
-    fn key(&mut self, k: KeyEvent) {
+    fn key(&mut self, k: KeyEvent) -> Option<Cmd> {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             self.quit = true;
-            return;
+            return None;
         }
         if let Some(p) = self.prompt.as_mut() {
             match k.code {
                 KeyCode::Esc => self.prompt = None,
                 KeyCode::Enter => {
-                    let p = self.prompt.take().unwrap();
-                    self.submit(p);
+                    let p = self.prompt.take()?;
+                    return self.submit(p);
                 }
                 KeyCode::Backspace => {
                     p.text.pop();
@@ -416,11 +479,11 @@ impl App {
                 KeyCode::Char(c) => p.text.push(c),
                 _ => {}
             }
-            return;
+            return None;
         }
         if self.help {
             self.help = false;
-            return;
+            return None;
         }
         if self.focus == Focus::Search {
             match k.code {
@@ -432,7 +495,7 @@ impl App {
                 KeyCode::Char(c) => self.query.push(c),
                 _ => {}
             }
-            return;
+            return None;
         }
         let len = self.len();
         let sel = self.list.selected().unwrap_or(0).min(len.saturating_sub(1));
@@ -487,9 +550,10 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.list.select(Some((sel + 1).min(len.saturating_sub(1))))
             }
-            _ if self.focus == Focus::Content => self.content_key(k.code, sel),
+            _ if self.focus == Focus::Content => return self.content_key(k.code, sel),
             _ => {}
         }
+        None
     }
 
     fn switch(&mut self, to: usize) {
@@ -497,7 +561,7 @@ impl App {
         self.list.select(Some(0));
     }
 
-    fn content_key(&mut self, code: KeyCode, sel: usize) {
+    fn content_key(&mut self, code: KeyCode, sel: usize) -> Option<Cmd> {
         match self.section() {
             Section::Category(_) => {
                 let hash = self
@@ -515,7 +579,7 @@ impl App {
                     KeyCode::Char('d') | KeyCode::Enter => {
                         let chosen = self.chosen();
                         self.marked.clear();
-                        self.add(chosen, None);
+                        return Some(Cmd::Add(chosen, None));
                     }
                     KeyCode::Char('D') => {
                         let chosen = self.chosen();
@@ -552,68 +616,35 @@ impl App {
                 }
             }
             Section::Downloads | Section::Seeding => {
-                let Some(row) = self.rows().into_iter().nth(sel) else {
-                    return;
-                };
-                let engine = self.engine.clone();
-                match (code, row) {
-                    (KeyCode::Char('p'), Row::Live(i)) => self.spawn(async move {
-                        if i.state == State::Paused {
-                            engine.resume(i.id).await?;
-                            Ok(format!("Resumed {}", i.name))
-                        } else {
-                            engine.pause(i.id).await?;
-                            Ok(format!("Paused {}", i.name))
-                        }
-                    }),
-                    // An unfinished download's partial files go with it; a seed's files stay.
-                    (KeyCode::Char('c'), Row::Live(i)) => self.spawn(async move {
-                        // The row on screen is up to a tick old: decide on a fresh read, so a
-                        // download that finished since then keeps its files.
-                        let partial = engine
-                            .items()
-                            .iter()
-                            .find(|f| f.id == i.id && f.info_hash == i.info_hash)
-                            .is_some_and(|f| deletes_files(f, &engine.history()));
-                        engine.remove(i.id, partial).await?;
-                        Ok(format!(
-                            "{} {}",
-                            if partial {
-                                "Cancelled"
-                            } else {
-                                "Removed (files kept)"
-                            },
-                            i.name
-                        ))
-                    }),
-                    (KeyCode::Char('c'), Row::Recent(h)) => {
-                        self.engine.forget_history(&h.info_hash);
-                        self.notice = format!("Removed {} from the list (files stay)", h.name);
-                    }
+                let row = self.rows().into_iter().nth(sel)?;
+                return match (code, row) {
+                    (KeyCode::Char('p'), Row::Live(i)) => Some(Cmd::PauseOrResume(i)),
+                    (KeyCode::Char('c'), Row::Live(i)) => Some(Cmd::Cancel(i)),
+                    (KeyCode::Char('c'), Row::Recent(h)) => Some(Cmd::Forget(h)),
                     (KeyCode::Char('C'), _) if self.section() == Section::Downloads => {
-                        self.engine.clear_history();
-                        self.notice = "Cleared the recently downloaded list (files stay)".into();
+                        Some(Cmd::ClearHistory)
                     }
-                    _ => {}
-                }
+                    _ => None,
+                };
             }
         }
+        None
     }
 
-    fn submit(&mut self, p: Prompt) {
+    fn submit(&mut self, p: Prompt) -> Option<Cmd> {
         let text = p.text.trim().to_string();
         match p.kind {
-            PromptKind::Magnet => self.add(vec![text], None),
+            PromptKind::Magnet => return Some(Cmd::Add(vec![text], None)),
             PromptKind::DownloadTo(magnets) if !text.is_empty() => {
                 self.marked.clear();
-                self.add(magnets, Some(expand(&text)));
+                return Some(Cmd::Add(magnets, Some(expand(&text))));
             }
             PromptKind::DefaultFolder if !text.is_empty() => {
                 // Saved for every later run, so it must not depend on today's working folder.
                 let dir = expand(&text);
                 let dir = std::path::absolute(&dir).unwrap_or(dir);
                 if dir == self.cfg.download_dir {
-                    return;
+                    return None;
                 }
                 let cfg = Config {
                     download_dir: dir.clone(),
@@ -621,7 +652,7 @@ impl App {
                 };
                 if let Err(e) = config::save(&cfg) {
                     self.notice = format!("✗ could not save config.json: {e}");
-                    return;
+                    return None;
                 }
                 self.cfg = cfg;
                 // librqbit fixes its default folder at start, so the loop restarts the
@@ -630,6 +661,7 @@ impl App {
             }
             _ => {}
         }
+        None
     }
 
     // ------------------------------------------------------------------ drawing
