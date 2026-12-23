@@ -10,13 +10,17 @@ use librqbit::{
     SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const HISTORY_CAP: usize = 500;
+/// How long a magnet may take to find its metadata before the add gives up.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -60,6 +64,8 @@ pub struct HistoryItem {
 pub struct Engine {
     session: Arc<Session>,
     history: Mutex<Vec<HistoryItem>>,
+    /// Hashes seen downloading this run; finishing one of them is what gets it into history.
+    incomplete: Mutex<HashSet<String>>,
     history_file: PathBuf,
     default_dir: PathBuf,
 }
@@ -101,6 +107,7 @@ impl Engine {
         Ok(Self {
             session,
             history: Mutex::new(history),
+            incomplete: Mutex::default(),
             history_file,
             default_dir: download_dir,
         })
@@ -126,22 +133,32 @@ impl Engine {
         } else {
             AddTorrent::from_local_filename(source)?
         };
+        let output_folder = match dir {
+            Some(d) => Some(
+                d.to_str()
+                    .ok_or("that folder's name is not valid UTF-8")?
+                    .to_owned(),
+            ),
+            None => None,
+        };
         let opts = AddTorrentOptions {
-            // Lets an interrupted or already-present download resume and seed.
+            // Adopt files already at the target path and verify them, so an interrupted
+            // or re-added download resumes instead of starting over. webtorrent does the
+            // same; the cost is that an unrelated file with the same name gets written into.
             overwrite: true,
             // ponytail: a chosen folder gets multi-file torrents flat, without the
             // per-torrent subfolder the default folder gets; librqbit only knows the
             // name after metadata. Add a list_only pre-pass if that bothers anyone.
-            output_folder: dir.map(|d| d.to_string_lossy().into_owned()),
+            output_folder,
             trackers: (!trackers.is_empty()).then(|| trackers.to_vec()),
             ..Default::default()
         };
-        let handle = self
-            .session
-            .add_torrent(add, Some(opts))
-            .await?
-            .into_handle()
-            .ok_or("torrent was not added")?;
+        let handle =
+            tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
+                .await
+                .map_err(|_| "no peer sent the torrent's details within 5 minutes")??
+                .into_handle()
+                .ok_or("torrent was not added")?;
         Ok(handle.info_hash().as_string())
     }
 
@@ -184,20 +201,31 @@ impl Engine {
             .clone()
     }
 
-    pub fn forget_history(&self, info_hash: Option<&str>) {
+    /// Drop one finished download from the list. Its files stay.
+    pub fn forget_history(&self, info_hash: &str) {
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        h.retain(|x| info_hash.is_some_and(|i| i != x.info_hash));
+        h.retain(|x| x.info_hash != info_hash);
         save_history(&self.history_file, &h);
     }
 
+    pub fn clear_history(&self) {
+        let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        h.clear();
+        save_history(&self.history_file, &h);
+    }
+
+    /// History gets a torrent when it finishes in front of us: seen incomplete this run,
+    /// complete now. Seeds restored at startup never re-enter, so a forget sticks.
     fn record_finished(&self, items: &[Item]) {
+        let mut incomplete = self.incomplete.lock().unwrap_or_else(|e| e.into_inner());
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
-        for i in items.iter().filter(|i| {
-            i.state == State::Seeding
-                || (i.state == State::Paused && i.total_bytes > 0 && i.done_bytes == i.total_bytes)
-        }) {
-            if h.iter().any(|x| x.info_hash == i.info_hash) {
+        for i in items {
+            if i.total_bytes == 0 || i.done_bytes < i.total_bytes {
+                incomplete.insert(i.info_hash.clone());
+                continue;
+            }
+            if !incomplete.remove(&i.info_hash) {
                 continue;
             }
             let dir = self
@@ -205,6 +233,7 @@ impl Engine {
                 .get(TorrentIdOrHash::Id(i.id))
                 .map(|t| t.output_folder().to_path_buf())
                 .unwrap_or_else(|| self.default_dir.clone());
+            h.retain(|x| x.info_hash != i.info_hash);
             h.insert(
                 0,
                 HistoryItem {
@@ -241,6 +270,7 @@ fn item(id: usize, t: &ManagedTorrent) -> Item {
     let state = match (&s.state, s.error.is_some(), s.finished) {
         (_, true, _) | (TorrentStatsState::Error, ..) => State::Failed,
         (TorrentStatsState::Paused, ..) => State::Paused,
+        (TorrentStatsState::Initializing { paused: true }, ..) => State::Paused,
         (TorrentStatsState::Initializing { .. }, ..) => State::Starting,
         (TorrentStatsState::Live, _, true) => State::Seeding,
         (TorrentStatsState::Live, _, false) => State::Downloading,
