@@ -4,65 +4,72 @@
 
 use serde_json::{Map, Value};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const APP: &str = "torlink";
 
-fn home() -> PathBuf {
-    let order = if cfg!(windows) {
+/// An environment lookup that treats an empty variable as unset, as env-paths does.
+type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+fn var(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|v| !v.is_empty())
+}
+
+fn home_in(get: Env, os: &str) -> PathBuf {
+    let order = if os == "windows" {
         ["USERPROFILE", "HOME"]
     } else {
         ["HOME", "USERPROFILE"]
     };
     order
         .iter()
-        .filter_map(env::var_os)
-        .find(|v| !v.is_empty())
+        .find_map(|v| get(v))
         .map(PathBuf::from)
         // ponytail: no home at all only happens in stripped containers; temp keeps paths absolute.
         .unwrap_or_else(env::temp_dir)
 }
 
-fn xdg(var: &str, fallback: &str) -> PathBuf {
-    match env::var_os(var) {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => home().join(fallback),
-    }
+fn home() -> PathBuf {
+    home_in(&var, env::consts::OS)
 }
 
 /// (config dir, data dir), as env-paths("torlink", { suffix: "" }) gives them.
-fn base_dirs() -> (PathBuf, PathBuf) {
-    if let Some(dir) = env::var_os("TORLINK_STATE_DIR").filter(|d| !d.is_empty()) {
+fn base_dirs_in(get: Env, os: &str) -> (PathBuf, PathBuf) {
+    if let Some(dir) = get("TORLINK_STATE_DIR") {
         let dir = PathBuf::from(dir);
         return (dir.join("config"), dir.join("data"));
     }
-    if cfg!(target_os = "macos") {
-        let lib = home().join("Library");
-        (
-            lib.join("Preferences").join(APP),
-            lib.join("Application Support").join(APP),
-        )
-    } else if cfg!(windows) {
-        let roaming = env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join("AppData/Roaming"));
-        let local = env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join("AppData/Local"));
-        (
-            roaming.join(APP).join("Config"),
-            local.join(APP).join("Data"),
-        )
-    } else {
-        (
-            xdg("XDG_CONFIG_HOME", ".config").join(APP),
-            xdg("XDG_DATA_HOME", ".local/share").join(APP),
-        )
+    let home = home_in(get, os);
+    let or_home =
+        |v: &str, fallback: &str| get(v).map_or_else(|| home.join(fallback), PathBuf::from);
+    match os {
+        "macos" => {
+            let lib = home.join("Library");
+            (
+                lib.join("Preferences").join(APP),
+                lib.join("Application Support").join(APP),
+            )
+        }
+        "windows" => (
+            or_home("APPDATA", "AppData/Roaming")
+                .join(APP)
+                .join("Config"),
+            or_home("LOCALAPPDATA", "AppData/Local")
+                .join(APP)
+                .join("Data"),
+        ),
+        _ => (
+            or_home("XDG_CONFIG_HOME", ".config").join(APP),
+            or_home("XDG_DATA_HOME", ".local/share").join(APP),
+        ),
     }
+}
+
+fn base_dirs() -> (PathBuf, PathBuf) {
+    base_dirs_in(&var, env::consts::OS)
 }
 
 pub fn config_file() -> PathBuf {
@@ -138,8 +145,12 @@ fn decode(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn load() -> Config {
+    load_from(&config_file())
+}
+
+fn load_from(path: &Path) -> Config {
     parse(
-        &fs::read(config_file())
+        &fs::read(path)
             .ok()
             .and_then(|b| decode(&b))
             .unwrap_or_default(),
@@ -151,10 +162,13 @@ static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Save the fields torlink owns, keeping any keys written by hand (indexers, seasonal...).
 /// A file that does not parse is set aside as config.json.invalid before it is replaced.
 pub fn save(cfg: &Config) -> io::Result<()> {
+    save_to(&config_file(), cfg)
+}
+
+fn save_to(path: &Path, cfg: &Config) -> io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = config_file();
     let mut obj = Map::new();
-    if let Ok(bytes) = fs::read(&path) {
+    if let Ok(bytes) = fs::read(path) {
         match decode(&bytes).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             Some(Value::Object(m)) => obj = m,
             Some(_) => {}
@@ -167,7 +181,7 @@ pub fn save(cfg: &Config) -> io::Result<()> {
         cfg.download_dir.to_string_lossy().into(),
     );
     obj.insert("trackers".into(), cfg.trackers.clone().into());
-    write_json_atomic(&path, &Value::Object(obj))
+    write_json_atomic(path, &Value::Object(obj))
 }
 
 /// Write via a temp file and rename, so a crash never leaves half a file.
