@@ -35,7 +35,7 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn list<'a>(v: Option<&'a Value>) -> impl Iterator<Item = &'a Value> {
+fn list(v: Option<&Value>) -> impl Iterator<Item = &Value> {
     v.and_then(Value::as_array).into_iter().flatten()
 }
 
@@ -236,7 +236,7 @@ pub async fn eztv(q: &str) -> Found {
         );
     }
     let mut out = eztv_rows(&rows);
-    out.sort_by(|a, b| b.seeders.cmp(&a.seeders));
+    out.sort_by_key(|r| std::cmp::Reverse(r.seeders));
     out.truncate(100);
     Ok(out)
 }
