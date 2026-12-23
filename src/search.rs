@@ -117,6 +117,16 @@ fn failed(e: &HttpError) -> Outcome {
     }
 }
 
+/// JS prints 45000 / 1000 as "45" and 1500 / 1000 as "1.5"; so does f64.
+fn timed_out(timeout_ms: u64) -> Outcome {
+    Outcome {
+        ok: false,
+        count: 0,
+        error: Some(format!("timed out after {}s", timeout_ms as f64 / 1000.0)),
+        code: Some("timeout".into()),
+    }
+}
+
 type Found = Result<Vec<TorrentResult>, HttpError>;
 
 /// Each picked source's answer, or None if it had none in time. As in Node,
@@ -174,12 +184,7 @@ pub async fn run(args: &[String]) -> i32 {
                 outcome
             }
             Some(Err(e)) => failed(&e),
-            None => Outcome {
-                ok: false,
-                count: 0,
-                error: Some(format!("timed out after {}s", timeout_ms as f64 / 1000.0)),
-                code: Some("timeout".into()),
-            },
+            None => timed_out(timeout_ms),
         };
         outcomes.push((source.info().id, outcome));
     }
@@ -264,6 +269,80 @@ mod tests {
         assert_eq!(parse_duration("1.5s"), None);
         assert_eq!(parse_duration("99999999999999999999999"), Some(u64::MAX));
         assert_eq!(parse_duration("99999999999999999d"), Some(u64::MAX));
+    }
+
+    #[test]
+    fn cli_arg_edges() {
+        let p = |s: &str| parse_args(&args(s)).map(|(q, c, t)| (q, c.map(String::from), t));
+        // The last of a repeated flag wins, as a JS object key does.
+        assert_eq!(
+            p("x --timeout 5 --timeout 10"),
+            Ok(("x".into(), None, 10_000))
+        );
+        assert_eq!(p("x --TIMEOUT 1"), Err("search (unknown --TIMEOUT)".into()));
+        // An unknown flag is named before a dangling one.
+        assert_eq!(p("x --a 1 --b"), Err("search (unknown --a)".into()));
+        assert_eq!(p("x -- 1"), Err("search (unknown --)".into()));
+        assert_eq!(p("x --"), Err("search (invalid --)".into()));
+        // A flag's value is the next word, whatever it looks like.
+        assert_eq!(
+            p("x --category --timeout"),
+            Err("search (invalid category '--timeout')".into())
+        );
+        assert_eq!(
+            p("x --category Movies"),
+            Err("search (invalid category 'Movies')".into())
+        );
+        assert_eq!(
+            p("--timeout 2H  amélie   --category anime"),
+            Ok(("amélie".into(), Some("anime".into()), 7_200_000))
+        );
+        assert_eq!(
+            p("x --timeout 0s"),
+            Err("search (invalid timeout '0s')".into())
+        );
+        assert_eq!(
+            p("x --timeout -1"),
+            Err("search (invalid timeout '-1')".into())
+        );
+        assert_eq!(
+            p("x --timeout 1w"),
+            Err("search (invalid timeout '1w')".into())
+        );
+        assert_eq!(
+            p("x --timeout ٣"),
+            Err("search (invalid timeout '٣')".into())
+        );
+        assert_eq!(p("-x"), Ok(("-x".into(), None, 45_000)));
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("s"), None);
+        assert_eq!(parse_duration("1ms"), None);
+        assert_eq!(parse_duration("007m"), Some(420_000));
+    }
+
+    #[test]
+    fn outcomes_read_like_node() {
+        let json = |o: Outcome| serde_json::to_string(&o).unwrap();
+        assert_eq!(
+            json(timed_out(45_000)),
+            r#"{"ok":false,"count":0,"error":"timed out after 45s","code":"timeout"}"#
+        );
+        assert_eq!(
+            timed_out(1_500).error.as_deref(),
+            Some("timed out after 1.5s")
+        );
+        assert_eq!(
+            timed_out(MAX_TIMEOUT_MS).error.as_deref(),
+            Some("timed out after 2147483.647s")
+        );
+        let e = HttpError {
+            status: 0,
+            message: "dns".into(),
+        };
+        assert_eq!(
+            json(failed(&e)),
+            r#"{"ok":false,"count":0,"error":"dns","code":"no response"}"#
+        );
     }
 
     #[tokio::test]
