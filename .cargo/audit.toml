@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # ringbuf 0.4.8, via librqbit-utp: memory error only when an element's
+    # Drop panics. librqbit-utp stores plain bytes (u8), which have no Drop.
+    # Remove when librqbit moves to ringbuf >= 0.5.2.
+    "RUSTSEC-2026-0293",
+]
