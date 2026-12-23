@@ -170,3 +170,45 @@ publish.
 - **Checked:** in a container with no route to the internet except the
   proxy, the live download test passes, and the proxy log shows tracker
   host names arriving unresolved.
+
+## D11. Security review: safe by default
+
+Three reviewers read the code from three sides: network privacy,
+untrusted input, and the build pipeline. What changed, and the rule
+behind each change:
+
+- **Allowlists, not blocklists.** The first proxy filter removed
+  `udp://` trackers by matching text. A URL parser later tidies
+  `u<tab>dp://` or `%75dp://` into a working UDP URL, so the filter
+  could be passed. Now only exact `http://` and `https://` trackers
+  are kept, and each torrent is rebuilt from parsed parts: a magnet
+  from its hash, name and trackers, a `.torrent` from its info
+  dictionary alone. This supersedes the `xdp://` byte patch in D10.
+- **Unknown means stop.** A `config.json` that does not parse, a
+  `proxy` value that is not text, or a missing `HOME` ends the program.
+  None of them may quietly mean "no proxy" or "use the shared temp
+  folder".
+- **One gate for site data.** Every search row passes `safe()`: a real
+  40-digit hash, a cleaned name, and a magnet that is a magnet for that
+  hash. Fetches have timeouts, size caps and https only.
+- **A torrent owns one folder.** Each torrent gets a subfolder named by
+  torlnk, and new torrents never write into existing files. This gave
+  up resuming a re-added torrent from files already on disk; restored
+  downloads still resume.
+- **Fewer labels.** The User-Agent is `torlnk` alone, and the engine
+  keeps librqbit's default peer id.
+- **Pipeline.** Releases only from `main`, actions pinned to commits,
+  attestations, `cargo audit`, Dependabot, no unsafe code.
+
+Left as it is, on purpose:
+
+- The daily update check stays on. Getting security fixes to users
+  matters more than one request a day, and it can be turned off.
+- `torlnk update` trusts the release's own sha256. The attestation can
+  be checked by hand; the binary does not verify it.
+- The download folder keeps normal permissions, since people share it
+  with media players.
+- Three public trackers are plain http. No https address is known for
+  them.
+- librqbit has no protocol encryption, and still binds one unused UDP
+  socket in proxy mode.

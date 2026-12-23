@@ -80,7 +80,10 @@ async fn main() {
 async fn open(add: Option<String>) -> Result<(), engine::Error> {
     // Two windows on one engine state would corrupt it; the OS drops the lock if we crash.
     let dir = config::data_dir();
-    std::fs::create_dir_all(&dir)?;
+    config::private_dir(&dir)?;
+    if let Some(c) = config::config_file().parent() {
+        config::private_dir(c)?;
+    }
     let lock = std::fs::File::create(dir.join("lock"))?;
     match lock.try_lock() {
         Ok(()) => {}

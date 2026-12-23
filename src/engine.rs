@@ -9,7 +9,6 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
     ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
-    generate_azereus_style,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -149,63 +148,96 @@ impl Engine {
         dir: Option<&Path>,
         trackers: &[String],
     ) -> Result<String, Error> {
-        let web = source.starts_with("http://") || source.starts_with("https://");
         let mut trackers: Vec<String> = trackers.to_vec();
         if self.proxied {
-            // Nothing may reach a UDP tracker. With DHT off too, the public HTTP
-            // trackers are what is left to find peers with, so every torrent gets them.
+            // With DHT off, the public HTTP trackers are what is left to find peers with.
             trackers.extend(crate::sources::TRACKERS.iter().map(|t| t.to_string()));
-            trackers.retain(|t| !is_udp(t));
         }
-        let add = if source.starts_with("magnet:") {
+        // Every torrent is taken apart and rebuilt from the parts torlnk
+        // understands, so nothing else in a link or file reaches librqbit.
+        let (add, name, hash) = if source.starts_with("magnet:") {
+            let m = librqbit::Magnet::parse(source).map_err(|e| format!("bad magnet link: {e}"))?;
+            let hash = m
+                .as_id20()
+                .ok_or("this magnet link has no v1 info hash")?
+                .as_string();
             // librqbit takes a magnet's trackers from the link only, so ours go into it.
-            let mut magnet = if self.proxied {
-                magnet_without_udp(source)
-            } else {
-                source.to_owned()
-            };
-            for t in &trackers {
-                magnet.push_str(&format!("&tr={}", crate::sources::euri(t)));
+            let mut link = format!("magnet:?xt=urn:btih:{hash}");
+            if let Some(n) = &m.name {
+                link.push_str(&format!("&dn={}", crate::sources::euri(n)));
             }
-            AddTorrent::from_url(magnet)
-        } else if self.proxied {
-            // Fetched here, not by librqbit, so the file can be cleaned before it is used.
-            let bytes = if web {
+            for t in m.trackers.iter().chain(&trackers) {
+                if !self.proxied || is_http(t) {
+                    link.push_str(&format!("&tr={}", crate::sources::euri(t)));
+                }
+            }
+            trackers.clear();
+            (AddTorrent::from_url(link), m.name, hash)
+        } else {
+            // Fetched here, not by librqbit: through the proxy, over https, with a size cap.
+            let bytes = if source.starts_with("http://") || source.starts_with("https://") {
                 crate::sources::fetch_bytes(source)
                     .await
                     .map_err(|e| e.message)?
             } else {
                 std::fs::read(source)?
             };
-            AddTorrent::from_bytes(without_udp_trackers(&bytes)?)
-        } else if web {
-            AddTorrent::from_url(source)
-        } else {
-            AddTorrent::from_local_filename(source)?
+            let t = librqbit::torrent_from_bytes(&bytes)
+                .map_err(|e| format!("not a valid .torrent file: {e}"))?;
+            let name = t
+                .info
+                .data
+                .name
+                .as_ref()
+                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned());
+            let hash = t.info_hash.as_string();
+            let bytes = if self.proxied {
+                trackers.extend(
+                    t.iter_announce()
+                        .map(|u| String::from_utf8_lossy(u.as_ref()).into_owned()),
+                );
+                info_only(&bytes)?
+            } else {
+                bytes
+            };
+            (AddTorrent::from_bytes(bytes), name, hash)
         };
-        let output_folder = match dir {
-            Some(d) => Some(
-                d.to_str()
-                    .ok_or("that folder's name is not valid UTF-8")?
-                    .to_owned(),
-            ),
-            None => None,
-        };
+        if self.proxied {
+            trackers.retain(|t| is_http(t));
+        }
+        // Every torrent gets its own subfolder, named here and not by the torrent.
+        // librqbit would put a single file straight into the download folder and
+        // name a multi-file folder after the torrent, so with the home folder as
+        // the download folder a torrent could add its own .profile or .config/….
+        let output_folder = Some(
+            dir.unwrap_or(&self.default_dir)
+                .join(folder_name(name.as_deref(), &hash))
+                .to_str()
+                .ok_or("that folder's name is not valid UTF-8")?
+                .to_owned(),
+        );
         let opts = AddTorrentOptions {
-            // Adopt files already at the target path and verify them, so an interrupted
-            // or re-added download resumes instead of starting over. webtorrent does the
-            // same; the cost is that an unrelated file with the same name gets written into.
-            overwrite: true,
-            // ponytail: a chosen folder gets multi-file torrents flat, without the
-            // per-torrent subfolder the default folder gets; librqbit only knows the
-            // name after metadata. Add a list_only pre-pass if that bothers anyone.
+            // A new torrent never writes into files that already exist: a torrent
+            // that reuses the name of an earlier download must not replace it.
+            // Downloads restored at start-up still resume; librqbit handles those.
+            overwrite: false,
             output_folder,
             trackers: (!trackers.is_empty()).then_some(trackers),
             ..Default::default()
         };
         let res = tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
             .await
-            .map_err(|_| "no peer sent the torrent's details within 5 minutes")??;
+            .map_err(|_| "no peer sent the torrent's details within 5 minutes")?
+            .map_err(|e| {
+                let e = format!("{e:#}");
+                if e.contains("allow_overwrite") {
+                    "files with this torrent's names already exist in the folder; \
+                     move them or choose another folder with o"
+                        .to_string()
+                } else {
+                    e
+                }
+            })?;
         let added = matches!(res, AddTorrentResponse::Added(..));
         let hash = res
             .into_handle()
@@ -318,45 +350,40 @@ impl Engine {
     }
 }
 
-fn is_udp(tracker: &str) -> bool {
-    tracker.trim_start().to_ascii_lowercase().starts_with("udp")
-}
-
-/// A magnet link without its UDP trackers.
-fn magnet_without_udp(magnet: &str) -> String {
-    magnet
-        .split('&')
-        .filter(|p| !p.to_ascii_lowercase().starts_with("tr=udp"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// A .torrent file whose UDP trackers can no longer be contacted.
+/// The only trackers allowed next to a proxy: plain http(s) URLs.
 ///
-/// `udp://` becomes `xdp://` everywhere outside the info dictionary. The length
-/// is the same, so the file stays valid, and the info hash does not change.
-/// librqbit drops trackers whose scheme it does not know.
-// ponytail: byte patch instead of a bencode round trip; swap for a real
-// re-encode if librqbit ever exposes one.
-fn without_udp_trackers(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let info = librqbit::torrent_from_bytes(bytes)
-        .map_err(|e| format!("not a valid .torrent file: {e}"))?
-        .info
-        .raw_bytes;
-    let start = info.as_ref().as_ptr() as usize - bytes.as_ptr() as usize;
-    let end = start + info.as_ref().len();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-    while i + 6 <= out.len() {
-        if (i + 6 <= start || i >= end) && out[i..i + 6].eq_ignore_ascii_case(b"udp://") {
-            out[i] = b'x';
-        }
-        i += 1;
-    }
-    Ok(out)
+/// This is an allowlist on purpose. A blocklist of `udp://` can be passed with
+/// spellings that a URL parser tidies up later, such as `u\tdp://`.
+fn is_http(tracker: &str) -> bool {
+    (tracker.starts_with("http://") || tracker.starts_with("https://"))
+        && !tracker.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Remove UDP trackers from everything librqbit saved, before it loads them.
+/// A .torrent file reduced to its info dictionary: no trackers, nodes or web seeds.
+/// The info hash covers only that dictionary, so it does not change.
+fn info_only(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let t = librqbit::torrent_from_bytes(bytes)
+        .map_err(|e| format!("not a valid .torrent file: {e}"))?;
+    Ok([b"d4:info", t.info.raw_bytes.as_ref(), b"e"].concat())
+}
+
+/// A safe folder name for a torrent: its name without path or control
+/// characters, or its info hash when nothing usable is left.
+fn folder_name(name: Option<&str>, hash: &str) -> String {
+    let clean: String = name
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .collect();
+    let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
+        hash.to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Remove every tracker a proxy cannot carry from what librqbit saved, before it loads it.
 fn scrub_session(dir: &Path) -> Result<(), Error> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
@@ -364,7 +391,7 @@ fn scrub_session(dir: &Path) -> Result<(), Error> {
     for path in entries.filter_map(|e| Some(e.ok()?.path())) {
         if path.extension().is_some_and(|x| x == "torrent") {
             let bytes = std::fs::read(&path)?;
-            let clean = without_udp_trackers(&bytes)?;
+            let clean = info_only(&bytes)?;
             if clean != bytes {
                 std::fs::write(&path, clean)?;
             }
@@ -381,7 +408,7 @@ fn scrub_session(dir: &Path) -> Result<(), Error> {
     if let Some(torrents) = v["torrents"].as_object_mut() {
         for t in torrents.values_mut() {
             if let Some(list) = t["trackers"].as_array_mut() {
-                list.retain(|u| !u.as_str().is_some_and(is_udp));
+                list.retain(|u| u.as_str().is_some_and(is_http));
             }
         }
     }
@@ -389,7 +416,6 @@ fn scrub_session(dir: &Path) -> Result<(), Error> {
 }
 
 fn opts(state: &Path, proxy: Option<&str>) -> SessionOptions {
-    let v = |s: &str| s.parse::<u8>().unwrap_or(0).min(63);
     // With a proxy, everything that cannot go through it is off, because it
     // would show the real address: DHT and UDP trackers (UDP), and listening
     // for incoming peers. Peers and HTTP trackers go through the proxy.
@@ -418,17 +444,8 @@ fn opts(state: &Path, proxy: Option<&str>) -> SessionOptions {
             ..Default::default()
         }),
         disable_local_service_discovery: true,
-        // Announce as torlnk, not rqbit: -TK0100- style peer id and a matching user agent.
-        peer_id: Some(generate_azereus_style(
-            *b"TK",
-            (
-                v(env!("CARGO_PKG_VERSION_MAJOR")),
-                v(env!("CARGO_PKG_VERSION_MINOR")),
-                v(env!("CARGO_PKG_VERSION_PATCH")),
-                0,
-            ),
-        )),
-        client_name_and_version: Some(format!("torlnk/{}", env!("CARGO_PKG_VERSION"))),
+        // No peer id or client name of our own: with few torlnk users, a torlnk
+        // label would single each one out. librqbit's defaults blend in.
         ..Default::default()
     }
 }
@@ -640,26 +657,51 @@ mod tests {
     }
 
     #[test]
-    fn proxy_mode_strips_udp_trackers_and_keeps_the_info_hash() {
+    fn proxy_mode_keeps_only_the_info_dictionary() {
         let before = torrent_with_udp();
-        let after = without_udp_trackers(&before).unwrap();
+        let after = info_only(&before).unwrap();
         let hash = |b: &[u8]| librqbit::torrent_from_bytes(b).unwrap().info_hash;
         assert_eq!(hash(&before), hash(&after), "info dict untouched");
         assert!(
-            after.windows(14).any(|w| w == b"10:udp://name1"),
-            "the name inside the info dict keeps its text"
+            tracker_urls(&after).is_empty(),
+            "no tracker of any kind survives"
         );
-        let urls = tracker_urls(&after);
-        assert!(urls.iter().any(|u| u == "http://h.example/ann"), "{urls:?}");
-        assert!(urls.iter().all(|u| !is_udp(u)), "{urls:?}");
-        assert!(without_udp_trackers(b"junk").is_err());
+        assert!(after.starts_with(b"d4:infod") && !after.windows(8).any(|w| w == b"announce"));
+        assert!(info_only(b"junk").is_err());
+    }
 
-        assert_eq!(
-            magnet_without_udp(
-                "magnet:?xt=urn:btih:aa&tr=udp%3A%2F%2Fa%3A1&tr=http%3A%2F%2Fb&TR=UDP://c:2&dn=x"
-            ),
-            "magnet:?xt=urn:btih:aa&tr=http%3A%2F%2Fb&dn=x"
-        );
+    #[test]
+    fn tracker_allowlist_refuses_every_disguise() {
+        for ok in ["http://t.example/ann", "https://t.example:443/a?k=1"] {
+            assert!(is_http(ok), "{ok}");
+        }
+        // Each of these is, or can be tidied by a URL parser into, a non-HTTP tracker.
+        for bad in [
+            "udp://t:1",
+            "UDP://t:1",
+            " udp://t:1",
+            "u\tdp://t:1",
+            "udp:/\n/t:1",
+            "wss://t",
+            " http://t",
+            "http://t\n",
+            "ht\ttp://t",
+            "HTTP://t",
+            "",
+        ] {
+            assert!(!is_http(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn folder_names_cannot_escape_or_hide() {
+        assert_eq!(folder_name(Some("Big Buck Bunny"), "aa"), "Big Buck Bunny");
+        assert_eq!(folder_name(Some("../../.ssh"), "aa"), "ssh");
+        assert_eq!(folder_name(Some(".bashrc"), "aa"), "bashrc");
+        assert_eq!(folder_name(Some("a/b\\c\u{1b}[2J"), "aa"), "abc[2J");
+        for empty in [None, Some(""), Some(".."), Some(" . / . ")] {
+            assert_eq!(folder_name(empty, "aa"), "aa", "{empty:?}");
+        }
     }
 
     #[test]
@@ -686,15 +728,11 @@ mod tests {
         std::fs::write(session.join("aa.torrent"), torrent_with_udp()).unwrap();
         std::fs::write(
             session.join("session.json"),
-            r#"{"torrents":{"0":{"trackers":["udp://a:1","https://b/ann"],"keep":1}}}"#,
+            r#"{"torrents":{"0":{"trackers":["udp://a:1","u\tdp://c:1","https://b/ann"],"keep":1}}}"#,
         )
         .unwrap();
         scrub_session(&session).unwrap();
-        assert!(
-            tracker_urls(&std::fs::read(session.join("aa.torrent")).unwrap())
-                .iter()
-                .all(|u| !is_udp(u))
-        );
+        assert!(tracker_urls(&std::fs::read(session.join("aa.torrent")).unwrap()).is_empty());
         let v: serde_json::Value =
             serde_json::from_slice(&std::fs::read(session.join("session.json")).unwrap()).unwrap();
         assert_eq!(
@@ -777,8 +815,13 @@ mod tests {
             .await
             .unwrap();
         let magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=wss%3A%2F%2Ftracker.webtorrent.dev";
-        let hash = engine.add(magnet, None, &[]).await.unwrap();
+        let chosen = root.join("chosen");
+        let hash = engine.add(magnet, Some(&chosen), &[]).await.unwrap();
         assert_eq!(hash, "08ada5a7a6183aae1e09d831df6748d566095a10");
+        assert!(
+            chosen.join("Sintel").is_dir(),
+            "every torrent gets its own subfolder"
+        );
 
         let mut got = 0;
         for _ in 0..90 {
