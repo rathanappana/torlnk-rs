@@ -86,32 +86,34 @@ impl Engine {
 
     async fn start_in(download_dir: PathBuf, state: PathBuf) -> Result<Self, Error> {
         std::fs::create_dir_all(&download_dir)?;
-        let session = Session::new_with_opts(
-            download_dir.clone(),
-            SessionOptions {
-                persistence: Some(SessionPersistenceConfig::Json {
-                    folder: Some(state.join("session")),
-                }),
-                fastresume: true,
-                // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
-                // the rest of our state so TORLINK_STATE_DIR and uninstalling cover it.
-                dht: Some(DhtSessionConfig {
-                    persistence: Some(DhtPersistenceConfig {
-                        config_filename: Some(state.join("dht.json")),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                // librqbit's default listener is TCP only; uTP reaches far more peers.
-                listen: Some(ListenerOptions {
-                    mode: ListenerMode::TcpAndUtp,
-                    ..Default::default()
-                }),
-                disable_local_service_discovery: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+        let session = match Session::new_with_opts(download_dir.clone(), opts(&state)).await {
+            Ok(s) => s,
+            // One bad entry in librqbit's session.json fails the whole start. Set the folder
+            // aside and start empty, rather than locking the user out; put it back if that
+            // was not the cause, so an unrelated failure never moves their torrents.
+            Err(e) => {
+                let live = state.join("session");
+                let bad = state.join(format!("session.bad-{}", now_ms() / 1000));
+                if std::fs::rename(&live, &bad).is_err() {
+                    return Err(e.into());
+                }
+                match Session::new_with_opts(download_dir.clone(), opts(&state)).await {
+                    Ok(s) => {
+                        // Printed before the TUI takes the screen, so it is in the scrollback.
+                        eprintln!(
+                            "torlink: could not restore torrents ({e:#}); old state kept in {}",
+                            bad.display()
+                        );
+                        s
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_dir_all(&live);
+                        let _ = std::fs::rename(&bad, &live);
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
         let history_file = state.join("history.json");
         let history = std::fs::read(&history_file)
             .ok()
@@ -267,6 +269,31 @@ impl Engine {
 
     pub async fn stop(&self) {
         self.session.stop().await;
+    }
+}
+
+fn opts(state: &Path) -> SessionOptions {
+    SessionOptions {
+        persistence: Some(SessionPersistenceConfig::Json {
+            folder: Some(state.join("session")),
+        }),
+        fastresume: true,
+        // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
+        // the rest of our state so TORLINK_STATE_DIR and uninstalling cover it.
+        dht: Some(DhtSessionConfig {
+            persistence: Some(DhtPersistenceConfig {
+                config_filename: Some(state.join("dht.json")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        // librqbit's default listener is TCP only; uTP reaches far more peers.
+        listen: Some(ListenerOptions {
+            mode: ListenerMode::TcpAndUtp,
+            ..Default::default()
+        }),
+        disable_local_service_discovery: true,
+        ..Default::default()
     }
 }
 
