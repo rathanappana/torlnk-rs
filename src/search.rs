@@ -6,6 +6,7 @@ use crate::sources::{self, Group, HttpError, Source, TorrentResult};
 use serde::Serialize;
 use std::io::Write;
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 /// After the timeout, answers already on their way get this long to land.
@@ -116,6 +117,34 @@ fn failed(e: &HttpError) -> Outcome {
     }
 }
 
+type Found = Result<Vec<TorrentResult>, HttpError>;
+
+/// Each picked source's answer, or None if it had none in time. As in Node,
+/// where the deadline aborts every source still running, an error or an
+/// empty answer that lands in the grace period after it is a timeout too:
+/// the source may have failed only because time was up.
+async fn gather(
+    mut rx: mpsc::UnboundedReceiver<sources::Answer>,
+    picked: &[Source],
+    timeout_ms: u64,
+) -> Vec<Option<Found>> {
+    let mut answers: Vec<Option<Found>> = picked.iter().map(|_| None).collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let cut_off = deadline + Duration::from_millis(SETTLE_GRACE_MS);
+    while let Ok(Some((source, found))) = tokio::time::timeout_at(cut_off, rx.recv()).await {
+        let late = tokio::time::Instant::now() >= deadline;
+        if late && found.as_ref().map_or(true, Vec::is_empty) {
+            continue;
+        }
+        let i = picked
+            .iter()
+            .position(|s| *s == source)
+            .expect("answers come from picked sources");
+        answers[i] = Some(found);
+    }
+    answers
+}
+
 /// Runs the command and returns the exit code.
 pub async fn run(args: &[String]) -> i32 {
     let (query, category, timeout_ms) = match parse_args(args) {
@@ -128,19 +157,7 @@ pub async fn run(args: &[String]) -> i32 {
     let timeout_ms = timeout_ms.min(MAX_TIMEOUT_MS);
     let picked = Source::select(category.and_then(Group::from_category));
 
-    let mut answers: Vec<Option<Result<Vec<TorrentResult>, HttpError>>> =
-        picked.iter().map(|_| None).collect();
-    let mut rx = sources::search(&query, &picked);
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(timeout_ms + SETTLE_GRACE_MS);
-    while let Ok(Some((source, found))) = tokio::time::timeout_at(deadline, rx.recv()).await {
-        let i = picked
-            .iter()
-            .position(|s| *s == source)
-            .expect("answers come from picked sources");
-        answers[i] = Some(found);
-    }
-    drop(rx);
+    let answers = gather(sources::search(&query, &picked), &picked, timeout_ms).await;
 
     let mut outcomes = vec![];
     let mut rows = vec![];
@@ -247,6 +264,43 @@ mod tests {
         assert_eq!(parse_duration("1.5s"), None);
         assert_eq!(parse_duration("99999999999999999999999"), Some(u64::MAX));
         assert_eq!(parse_duration("99999999999999999d"), Some(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn late_failures_are_timeouts() {
+        use Source::*;
+        let picked = [Fitgirl, Yts, TpbMovies, Eztv, TpbTv, Nyaa];
+        let (tx, rx) = mpsc::unbounded_channel();
+        let row = || vec![TorrentResult::new("eztv", "a".repeat(40), "x".into())];
+        let down = || {
+            Err(HttpError {
+                status: 503,
+                message: "down".into(),
+            })
+        };
+        tx.send((Fitgirl, Ok(vec![]))).unwrap();
+        tx.send((Yts, down())).unwrap();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            tx.send((TpbMovies, Ok(vec![]))).unwrap();
+            tx.send((Eztv, Ok(row()))).unwrap();
+            tx.send((TpbTv, down())).unwrap();
+            // Nyaa never answers; the channel closes when tx drops.
+        });
+        let answers = gather(rx, &picked, 30).await;
+        late.await.unwrap();
+        let got: Vec<_> = answers
+            .iter()
+            .map(|a| {
+                a.as_ref()
+                    .map(|f| f.as_ref().map(Vec::len).map_err(|e| e.status))
+            })
+            .collect();
+        // In time: an empty answer and an error stand. Late: only rows do.
+        assert_eq!(
+            got,
+            [Some(Ok(0)), Some(Err(503)), None, Some(Ok(1)), None, None]
+        );
     }
 
     #[test]
