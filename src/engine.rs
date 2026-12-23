@@ -6,8 +6,9 @@
 
 use crate::config;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, ManagedTorrent, Session,
-    SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
+    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent,
+    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
+    dht::DhtPersistenceConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -89,6 +90,15 @@ impl Engine {
                     folder: Some(state.join("session")),
                 }),
                 fastresume: true,
+                // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
+                // the rest of our state so TORLINK_STATE_DIR and uninstalling cover it.
+                dht: Some(DhtSessionConfig {
+                    persistence: Some(DhtPersistenceConfig {
+                        config_filename: Some(state.join("dht.json")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 // librqbit's default listener is TCP only; uTP reaches far more peers.
                 listen: Some(ListenerOptions {
                     mode: ListenerMode::TcpAndUtp,
