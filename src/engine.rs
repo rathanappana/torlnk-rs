@@ -205,17 +205,17 @@ impl Engine {
         if self.proxied {
             trackers.retain(|t| is_http(t));
         }
-        // A chosen folder gets one subfolder per torrent. Without it, a torrent
-        // sent to the home folder could drop its own .bashrc or .ssh there.
-        let output_folder = match dir {
-            Some(d) => Some(
-                d.join(folder_name(name.as_deref(), &hash))
-                    .to_str()
-                    .ok_or("that folder's name is not valid UTF-8")?
-                    .to_owned(),
-            ),
-            None => None,
-        };
+        // Every torrent gets its own subfolder, named here and not by the torrent.
+        // librqbit would put a single file straight into the download folder and
+        // name a multi-file folder after the torrent, so with the home folder as
+        // the download folder a torrent could add its own .profile or .config/….
+        let output_folder = Some(
+            dir.unwrap_or(&self.default_dir)
+                .join(folder_name(name.as_deref(), &hash))
+                .to_str()
+                .ok_or("that folder's name is not valid UTF-8")?
+                .to_owned(),
+        );
         let opts = AddTorrentOptions {
             // A new torrent never writes into files that already exist: a torrent
             // that reuses the name of an earlier download must not replace it.
@@ -820,7 +820,7 @@ mod tests {
         assert_eq!(hash, "08ada5a7a6183aae1e09d831df6748d566095a10");
         assert!(
             chosen.join("Sintel").is_dir(),
-            "a chosen folder gets a subfolder per torrent"
+            "every torrent gets its own subfolder"
         );
 
         let mut got = 0;
