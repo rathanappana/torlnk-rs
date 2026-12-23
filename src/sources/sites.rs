@@ -43,16 +43,19 @@ fn list(v: Option<&Value>) -> impl Iterator<Item = &Value> {
 
 const YTS_HOSTS: [&str; 3] = ["yts.mx", "yts.am", "yts.rs"];
 
-pub async fn yts(q: &str) -> Found {
+fn yts_url(host: &str, q: &str) -> String {
     let params = if q.is_empty() {
         query(&[("limit", "50"), ("sort_by", "date_added")])
     } else {
         query(&[("limit", "50"), ("query_term", q)])
     };
+    format!("https://{host}/api/v2/list_movies.json?{params}")
+}
+
+pub async fn yts(q: &str) -> Found {
     let mut last = None;
     for host in YTS_HOSTS {
-        let url = format!("https://{host}/api/v2/list_movies.json?{params}");
-        match fetch_json(&url, 1, "YTS", false).await {
+        match fetch_json(&yts_url(host, q), 1, "YTS", false).await {
             Ok(v) => return Ok(yts_parse(&v)),
             Err(e) => last = Some(e),
         }
@@ -107,7 +110,7 @@ pub async fn tpb(q: &str, source: &'static str, cats: &[u32], top: u32) -> Found
         let v = get(format!("{APIBAY}/precompiled/data_top100_{top}.json")).await?;
         return Ok(tpb_parse(&v, source, None));
     }
-    let url = format!("{APIBAY}/q.php?q={}", euri(q));
+    let url = tpb_url(q);
     let mut v = get(url.clone()).await?;
     // apibay sometimes answers a lone "no results" row for a query that has
     // results; asking again across all categories gets them.
@@ -115,6 +118,10 @@ pub async fn tpb(q: &str, source: &'static str, cats: &[u32], top: u32) -> Found
         v = get(format!("{url}&cat=0")).await?;
     }
     Ok(tpb_parse(&v, source, Some(cats)))
+}
+
+fn tpb_url(q: &str) -> String {
+    format!("{APIBAY}/q.php?q={}", euri(q))
 }
 
 fn tpb_sentinel(v: &Value) -> bool {
@@ -154,10 +161,13 @@ const EZTV_INDEX_TTL: Duration = Duration::from_secs(5 * 60);
 // pages, then against the full catalogue of the first shows that matched.
 static EZTV_RECENT: Mutex<Option<(Instant, Vec<Value>)>> = Mutex::new(None);
 
+fn eztv_url(params: &str) -> String {
+    format!("{EZTV}?limit=100&{params}")
+}
+
 /// One page of the API; `params` follows `limit=100&`.
 async fn eztv_page(params: String, retries: u32) -> Result<Vec<Value>, HttpError> {
-    let url = format!("{EZTV}?limit=100&{params}");
-    let v = fetch_json(&url, retries, "EZTV", false).await?;
+    let v = fetch_json(&eztv_url(&params), retries, "EZTV", false).await?;
     Ok(list(v.get("torrents")).cloned().collect())
 }
 
@@ -284,12 +294,15 @@ fn eztv_rows(rows: &[Value]) -> Vec<TorrentResult> {
 
 // ---------------------------------------------------------------- Nyaa
 
+fn nyaa_url(q: &str) -> String {
+    let params = query(&[("page", "rss"), ("q", q), ("c", "0_0"), ("f", "0")]);
+    format!("https://nyaa.si/?{params}")
+}
+
 pub async fn nyaa(q: &str) -> Found {
-    let url = format!(
-        "https://nyaa.si/?{}",
-        query(&[("page", "rss"), ("q", q), ("c", "0_0"), ("f", "0")])
-    );
-    Ok(nyaa_parse(&fetch_text(&url, 5, "Nyaa", false).await?))
+    Ok(nyaa_parse(
+        &fetch_text(&nyaa_url(q), 5, "Nyaa", false).await?,
+    ))
 }
 
 /// The text between the first `open` and the `close` after it.
@@ -305,26 +318,29 @@ fn tag<'a>(item: &'a str, name: &str) -> &'a str {
     inner.strip_suffix("]]>").unwrap_or(inner).trim()
 }
 
-/// The few entities WordPress and Nyaa put in titles.
+/// The few entities WordPress and Nyaa put in titles. Each group is one pass,
+/// as one JS regex replace is: "&amp;#038;" becomes "&#038;", not "&".
 fn unescape_entities(s: &str) -> String {
+    let groups: [(&[&str], &str); 6] = [
+        (&["&#038;", "&#38;", "&amp;"], "&"),
+        (&["&#8211;", "&#8212;"], "-"),
+        (&["&#8217;", "&#039;", "&#39;", "&apos;"], "'"),
+        (&["&#8220;", "&#8221;", "&quot;"], "\""),
+        (&["&lt;"], "<"),
+        (&["&gt;"], ">"),
+    ];
     let mut s = s.to_string();
-    for (from, to) in [
-        ("&#038;", "&"),
-        ("&#38;", "&"),
-        ("&amp;", "&"),
-        ("&#8211;", "-"),
-        ("&#8212;", "-"),
-        ("&#8217;", "'"),
-        ("&#039;", "'"),
-        ("&#39;", "'"),
-        ("&apos;", "'"),
-        ("&#8220;", "\""),
-        ("&#8221;", "\""),
-        ("&quot;", "\""),
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-    ] {
-        s = s.replace(from, to);
+    for (from, to) in groups {
+        let (mut out, mut rest) = (String::with_capacity(s.len()), s.as_str());
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            rest = &rest[i..];
+            let f = from.iter().find(|f| rest.starts_with(**f));
+            out.push_str(f.map_or("&", |_| to));
+            rest = &rest[f.map_or(1, |f| f.len())..];
+        }
+        out.push_str(rest);
+        s = out;
     }
     s
 }
@@ -351,16 +367,18 @@ fn nyaa_parse(xml: &str) -> Vec<TorrentResult> {
 
 // ---------------------------------------------------------------- SubsPlease
 
-pub async fn subsplease(q: &str) -> Found {
+fn subsplease_url(q: &str) -> String {
     let params = if q.is_empty() {
         query(&[("tz", "UTC"), ("f", "latest")])
     } else {
         query(&[("tz", "UTC"), ("f", "search"), ("s", q)])
     };
-    let url = format!("https://subsplease.org/api/?{params}");
-    Ok(subsplease_parse(
-        &fetch_json(&url, 5, "SubsPlease", false).await?,
-    ))
+    format!("https://subsplease.org/api/?{params}")
+}
+
+pub async fn subsplease(q: &str) -> Found {
+    let v = fetch_json(&subsplease_url(q), 5, "SubsPlease", false).await?;
+    Ok(subsplease_parse(&v))
 }
 
 /// The number after `xl=` in a magnet, the exact length; 0 if absent.
@@ -413,10 +431,11 @@ fn subsplease_parse(v: &Value) -> Vec<TorrentResult> {
 
 // ---------------------------------------------------------------- BitTorrented
 
-pub async fn bittorrented(q: &str) -> Found {
-    // Shorter queries match half the index; the site refuses them anyway.
+/// None for a query too short to send: shorter ones match half the index,
+/// and the site refuses them anyway.
+fn bittorrented_url(q: &str) -> Option<String> {
     if q.chars().count() < 3 {
-        return Ok(vec![]);
+        return None;
     }
     let params = query(&[
         ("q", q),
@@ -425,7 +444,15 @@ pub async fn bittorrented(q: &str) -> Found {
         ("sortBy", "seeders"),
         ("sortOrder", "desc"),
     ]);
-    let url = format!("https://bittorrented.com/api/search/torrents?{params}");
+    Some(format!(
+        "https://bittorrented.com/api/search/torrents?{params}"
+    ))
+}
+
+pub async fn bittorrented(q: &str) -> Found {
+    let Some(url) = bittorrented_url(q) else {
+        return Ok(vec![]);
+    };
     Ok(bittorrented_parse(
         &fetch_json(&url, 1, "BitTorrented", true).await?,
     ))
@@ -523,7 +550,9 @@ fn rss_parse(xml: &str, source: &'static str) -> Vec<TorrentResult> {
             if hash.is_empty() {
                 return None;
             }
-            let title = between(item, "<title>", "</title>").filter(|t| !t.contains('\n'));
+            // JS `.` stops at every line terminator, not only \n.
+            let title = between(item, "<title>", "</title>")
+                .filter(|t| !t.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
             let date = between(item, "<pubDate>", "</pubDate>").unwrap_or("");
             Some(TorrentResult {
                 info_hash: normalize_info_hash(hash),
@@ -696,6 +725,15 @@ mod tests {
             unescape_entities("a &amp; b &#8211; c&#8217;s"),
             "a & b - c's"
         );
+        // One pass per group, like JS: a decoded "&" is not decoded again,
+        // but a later group still sees it.
+        assert_eq!(unescape_entities("&amp;#038; &#038;amp;"), "&#038; &amp;");
+        assert_eq!(unescape_entities("&amp;lt;&amp;#8217;"), "<'");
+        assert_eq!(
+            unescape_entities("&#039;&#39;&apos;&quot;&#8220;&#8221;&gt;&#8212;"),
+            "'''\"\"\">-"
+        );
+        assert_eq!(unescape_entities("é & &am &"), "é & &am &");
 
         let xml = r#"<rss><channel><item><title>Game &#8211; Deluxe</title><pubDate>Tue, 30 Jun 2026 00:00:00 +0000</pubDate><a href="magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U&amp;dn=x">magnet</a></item><item><title>News</title><pubDate>not a date</pubDate></item><item><title>Bad date</title><pubDate>not a date</pubDate><a href="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">m</a></item></channel></rss>"#;
         let rows = rss_parse(xml, "fitgirl");
@@ -711,5 +749,374 @@ mod tests {
         assert_eq!(rows[0].name, "Game - Deluxe");
         assert_eq!(rows[0].added, parse_date("2026-06-30"));
         assert_eq!((rows[1].added, rows[1].seeders), (Some(0.0), 0));
+
+        // A title split over lines is no title, as JS `.` does not cross any
+        // line terminator.
+        let hash = "c".repeat(40);
+        for title in ["a\nb", "a\r\nb", "a\rb", "a\u{2028}b"] {
+            let xml = format!(
+                r#"<item><title>{title}</title><a href="magnet:?xt=urn:btih:{hash}">m</a></item>"#
+            );
+            assert_eq!(
+                rss_parse(&xml, "fitgirl")[0].name,
+                "Unknown Title",
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn urls_are_the_spec_urls() {
+        assert_eq!(
+            yts_url("yts.mx", "dune part two"),
+            "https://yts.mx/api/v2/list_movies.json?limit=50&query_term=dune+part+two"
+        );
+        assert_eq!(
+            yts_url("yts.rs", ""),
+            "https://yts.rs/api/v2/list_movies.json?limit=50&sort_by=date_added"
+        );
+        assert_eq!(tpb_url("metallica"), "https://apibay.org/q.php?q=metallica");
+        assert_eq!(
+            tpb_url("tom & jerry's"),
+            "https://apibay.org/q.php?q=tom%20%26%20jerry's"
+        );
+        assert_eq!(
+            eztv_url("page=1"),
+            "https://eztvx.to/api/get-torrents?limit=100&page=1"
+        );
+        assert_eq!(
+            eztv_url(&query(&[("page", "1"), ("imdb_id", "123")])),
+            "https://eztvx.to/api/get-torrents?limit=100&page=1&imdb_id=123"
+        );
+        assert_eq!(
+            nyaa_url("frieren 1080p"),
+            "https://nyaa.si/?page=rss&q=frieren+1080p&c=0_0&f=0"
+        );
+        assert_eq!(nyaa_url(""), "https://nyaa.si/?page=rss&q=&c=0_0&f=0");
+        assert_eq!(
+            subsplease_url("frieren"),
+            "https://subsplease.org/api/?tz=UTC&f=search&s=frieren"
+        );
+        assert_eq!(
+            subsplease_url(""),
+            "https://subsplease.org/api/?tz=UTC&f=latest"
+        );
+        assert_eq!(
+            bittorrented_url("old school").as_deref(),
+            Some(
+                "https://bittorrented.com/api/search/torrents?q=old+school&type=video&limit=50&sortBy=seeders&sortOrder=desc"
+            )
+        );
+        assert_eq!(bittorrented_url(""), None);
+        assert_eq!(bittorrented_url("ab"), None);
+        assert_eq!(bittorrented_url("éé"), None);
+        assert!(bittorrented_url("abc").is_some());
+        assert_eq!(feed_url("https://x.site", "", 0), "https://x.site/feed/");
+        assert_eq!(
+            feed_url("https://x.site", "a+b/é", 1),
+            "https://x.site/?s=a%2Bb%2F%C3%A9&feed=rss2&orderby=relevance"
+        );
+    }
+
+    #[test]
+    fn numbers_read_like_js_number() {
+        let n = |v: Value| num(Some(&v));
+        assert_eq!(num(None), 0.0);
+        for (v, want) in [
+            (json!(12), 12.0),
+            (json!(-3.5), -3.5),
+            (json!(" 12 "), 12.0),
+            (json!("1e3"), 1000.0),
+            (json!(""), 0.0),
+            (json!("abc"), 0.0),
+            (json!("Infinity"), 0.0),
+            (json!("NaN"), 0.0),
+            (json!(null), 0.0),
+            (json!(true), 0.0),
+            (json!([1]), 0.0),
+            (json!({"a": 1}), 0.0),
+        ] {
+            assert_eq!(n(v.clone()), want, "{v}");
+        }
+        // Out-of-range numbers land at the ends of u64, never panic.
+        assert_eq!(n(json!(1e30)) as u64, u64::MAX);
+        assert_eq!(n(json!(-1)) as u64, 0);
+    }
+
+    #[test]
+    fn yts_hostile() {
+        for v in [
+            json!(null),
+            json!([]),
+            json!({"data": null}),
+            json!({"data": {"movies": "x"}}),
+            json!({"data": {"movies": [{"title": "x"}]}}),
+            json!({"data": {"movies": [{"torrents": [{"hash": ""}, {"hash": 5}]}]}}),
+        ] {
+            assert!(yts_parse(&v).is_empty(), "{v}");
+        }
+        let v = json!({"data": {"movies": [
+            {"title_long": "", "title": "Amélie", "date_uploaded_unix": "1634000000",
+             "torrents": [{"hash": "AB", "type": "web", "seeds": "7", "peers": -2, "size_bytes": 1e30}]},
+            {"torrents": [{"hash": "cd", "quality": ""}]}
+        ]}});
+        let rows = yts_parse(&v);
+        let r = &rows[0];
+        assert_eq!(
+            (r.info_hash.as_str(), r.name.as_str()),
+            ("ab", "Amélie [web]")
+        );
+        assert_eq!((r.seeders, r.leechers, r.size_bytes), (7, 0, u64::MAX));
+        // A date sent as a string is no date, as the JSON number it should be.
+        assert_eq!(r.added, None);
+        assert_eq!(rows[1].name, "Unknown");
+        assert!(rows[1].magnet.contains("&dn=Unknown&"));
+    }
+
+    #[test]
+    fn tpb_hostile() {
+        let row = |fields: Value| {
+            let mut it =
+                json!({"id": "1", "name": "n", "info_hash": "A".repeat(40), "category": "208"});
+            it.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            tpb_parse(&json!([it]), "tpb-tv", Some(TPB_TV_CATS))
+        };
+        let r = &row(json!({}))[0];
+        assert_eq!(
+            (r.info_hash.clone(), r.name.as_str()),
+            ("a".repeat(40), "n")
+        );
+        assert_eq!(
+            (r.seeders, r.leechers, r.size_bytes, r.num_files, r.added),
+            (0, 0, 0, None, None)
+        );
+        assert_eq!(row(json!({"name": ""}))[0].name, "Unknown");
+        assert_eq!(
+            row(json!({"num_files": "0", "added": "0"}))[0].num_files,
+            None
+        );
+        assert_eq!(row(json!({"num_files": "x", "added": "x"}))[0].added, None);
+        // apibay sends strings; numbers read the same.
+        let r = &row(json!({"seeders": 4, "num_files": 2, "added": 1.5, "category": 205}))[0];
+        assert_eq!((r.seeders, r.num_files, r.added), (4, Some(2), Some(1.5)));
+        for drop in [
+            json!({"info_hash": ""}),
+            json!({"info_hash": null}),
+            json!({"info_hash": "0".repeat(40)}),
+            json!({"id": "0"}),
+            json!({"category": "207"}),
+            json!({"category": null}),
+        ] {
+            assert!(row(drop.clone()).is_empty(), "{drop}");
+        }
+        // The top-100 lists skip the category filter.
+        let v = json!([{"id": "1", "info_hash": "b".repeat(40), "category": "999"}, 5, "x"]);
+        assert_eq!(tpb_parse(&v, "tpb-movies", None).len(), 1);
+        assert!(!tpb_sentinel(&json!([])));
+        assert!(!tpb_sentinel(&json!([{"id": 0}])));
+        assert!(!tpb_sentinel(&json!([{"id": "0"}, {"id": "0"}])));
+    }
+
+    #[test]
+    fn eztv_hostile() {
+        let rows = vec![
+            json!({"hash": "AA", "filename": "file.mkv", "magnet_url": ""}),
+            json!({"hash": "bb", "title": "", "seeds": "3", "size_bytes": "abc", "date_released_unix": "1"}),
+            json!({"hash": "aa", "title": "dupe"}),
+            json!({"hash": null, "title": "no hash"}),
+            json!("not an object"),
+        ];
+        let out = eztv_rows(&rows);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].info_hash.as_str(), out[0].name.as_str()),
+            ("aa", "file.mkv")
+        );
+        // No magnet from the API: torlink builds one.
+        assert!(
+            out[0]
+                .magnet
+                .starts_with("magnet:?xt=urn:btih:aa&dn=file.mkv&tr=")
+        );
+        assert_eq!(
+            (
+                out[1].name.as_str(),
+                out[1].seeders,
+                out[1].size_bytes,
+                out[1].added
+            ),
+            ("bb", 3, 0, None)
+        );
+
+        let tokens = |q: &str| {
+            q.to_lowercase()
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let t = json!({"title": "LUPIN S01", "filename": "Été.mkv"});
+        assert!(eztv_matches(&t, &tokens("lupin été")));
+        assert!(eztv_matches(&t, &tokens("s01 été.mkv")));
+        // Title and filename are joined by a space, so a token can span it.
+        assert!(eztv_matches(&t, &tokens("s01 été")));
+        assert!(!eztv_matches(&t, &tokens("lupin s02")));
+        assert!(eztv_matches(&json!({}), &[]));
+        assert!(!eztv_matches(&json!({}), &tokens("x")));
+    }
+
+    #[test]
+    fn nyaa_hostile() {
+        assert!(nyaa_parse("").is_empty());
+        assert!(nyaa_parse("<item>").is_empty());
+        assert!(nyaa_parse("<item><title>x</title><nyaa:infoHash></nyaa:infoHash>").is_empty());
+        assert!(nyaa_parse("<item><title></title><nyaa:infoHash>ab</nyaa:infoHash>").is_empty());
+        let xml = "<item><title><![CDATA[ Frieren &amp; Fern — 01 ]]></title><nyaa:infoHash> AB </nyaa:infoHash>\
+                   <nyaa:seeders>1e3</nyaa:seeders><nyaa:leechers>many</nyaa:leechers><nyaa:size>?</nyaa:size>\
+                   <pubDate>garbage</pubDate></item><item><title>é</title><nyaa:infoHash>cd</nyaa:infoHash>\
+                   <nyaa:seeders></nyaa:seeders><nyaa:leechers>-1</nyaa:leechers></item>";
+        let rows = nyaa_parse(xml);
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(
+            (r.info_hash.as_str(), r.name.as_str()),
+            ("ab", "Frieren & Fern — 01")
+        );
+        assert_eq!(
+            (r.seeders, r.leechers, r.size_bytes, r.added),
+            (1000, 0, 0, None)
+        );
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].seeders, rows[1].leechers),
+            ("é", 0, 0)
+        );
+
+        assert_eq!(tag("<a>x", "a"), "");
+        assert_eq!(tag("</a><a>x</a>", "a"), "x");
+        assert_eq!(tag("<a>\n x \n</a>", "a"), "x");
+        assert_eq!(tag("<a><![CDATA[x]]></a>", "a"), "x");
+        assert_eq!(between("é<b>é</b>", "<b>", "</b>"), Some("é"));
+        assert_eq!(between("<b>", "<b>", "</b>"), None);
+    }
+
+    #[test]
+    fn subsplease_hostile() {
+        for v in [
+            json!(null),
+            json!("x"),
+            json!({}),
+            json!({"k": null}),
+            json!({"k": {"downloads": "x"}}),
+        ] {
+            assert!(subsplease_parse(&v).is_empty(), "{v}");
+        }
+        let h = "a".repeat(40);
+        let v = json!({
+            "no magnet": {"downloads": [{"res": "1080"}, {"res": "720", "magnet": ""}]},
+            "bad magnet": {"downloads": [{"res": "1080", "magnet": "magnet:?xt=urn:btih:short"}]},
+            "z2 odd res": {"episode": "", "release_date": "soon",
+                "downloads": [{"res": "360", "magnet": format!(" magnet:?xt=urn:btih:{h}&xl=12x ")}, {"magnet": "magnet:?b"}]},
+            "z3 no res": {"show": "Show", "episode": "05",
+                "downloads": [{"magnet": "magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"}]},
+            "z1 480": {"downloads": [{"res": "480", "magnet": format!("magnet:?xt=urn:btih:{h}&dn=480")},
+                {"res": "4k", "magnet": format!("magnet:?xt=urn:btih:{h}")}]},
+        });
+        let rows = subsplease_parse(&v);
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        // serde_json keeps object keys sorted, not in the API's order.
+        assert_eq!(
+            names,
+            ["Unknown [480p]", "Unknown [360p]", "Show - 05 [?p]"]
+        );
+        assert!(rows[0].magnet.ends_with("&dn=480"));
+        assert_eq!(rows[1].magnet, format!("magnet:?xt=urn:btih:{h}&xl=12x"));
+        assert_eq!((rows[1].size_bytes, rows[1].added), (12, None));
+        assert_eq!(
+            rows[2].info_hash,
+            "6162636465666768696a6b6c6d6e6f7071727374"
+        );
+        assert_eq!((rows[2].seeders, rows[2].size_bytes), (0, 0));
+
+        assert_eq!(magnet_length("magnet:?xl=5"), 5);
+        assert_eq!(magnet_length("magnet:?xt=x&xl=123&dn=y"), 123);
+        assert_eq!(magnet_length("magnet:?dn=xl=9"), 0);
+        assert_eq!(magnet_length("magnet:?xl=x"), 0);
+        assert_eq!(magnet_length("magnet:?xl="), 0);
+        assert_eq!(magnet_length("é&xl=7é"), 7);
+    }
+
+    #[test]
+    fn bittorrented_hostile() {
+        for v in [
+            json!(null),
+            json!({"results": null}),
+            json!({"results": {"a": 1}}),
+        ] {
+            assert!(bittorrented_parse(&v).is_empty(), "{v}");
+        }
+        let v = json!({"results": [
+            {"torrent_infohash": "g".repeat(40)},
+            {"torrent_infohash": "é".repeat(20)},
+            {"torrent_infohash": 7},
+            {"torrent_infohash": "A".repeat(40), "torrent_name": "", "torrent_file_count": "6",
+             "torrent_seeders": "9", "torrent_total_size": -5, "torrent_created_at": "yesterday"},
+            {"torrent_infohash": "b".repeat(40), "torrent_file_count": -1,
+             "torrent_created_at": "2026-01-23T22:28:03.999Z"},
+        ]});
+        let rows = bittorrented_parse(&v);
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(
+            (
+                r.name.clone(),
+                r.num_files,
+                r.seeders,
+                r.size_bytes,
+                r.added
+            ),
+            ("a".repeat(40), None, 9, 0, None)
+        );
+        // Fractional seconds are floored, unlike the other sources.
+        assert_eq!(
+            (rows[1].num_files, rows[1].added),
+            (None, Some(1769207283.0))
+        );
+    }
+
+    #[test]
+    fn rss_hostile() {
+        let h = "c".repeat(40);
+        for xml in [
+            String::new(),
+            "<item>".into(),
+            "<item><a href=\"magnet:?xt=urn:btih:\">".into(),
+            format!("<item><a href=\"magnet:?xt=urn:btih:{h}>"),
+            format!("<item><a href='magnet:?xt=urn:btih:{h}'>"),
+            format!("<item><a href=\"MAGNET:?XT=URN:BTIH:{h}\">"),
+            "<item><a href=\"magnet:?xt=urn:btih:&amp;\">".into(),
+        ] {
+            assert!(rss_parse(&xml, "fitgirl").is_empty(), "{xml}");
+        }
+        let xml = format!(
+            "<item><title>Jeu é</title><A HREF=\"magnet:?xt=urn:btih:{}&amp;dn=é\">x</A></item>\
+             <item><a href=\"magnet:?xt=urn:btih:{h}é\">",
+            h.to_uppercase()
+        );
+        let rows = rss_parse(&xml, "fitgirl");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].info_hash.clone(), rows[0].name.as_str()),
+            (h.clone(), "Jeu é")
+        );
+        assert_eq!(
+            rows[0].magnet,
+            format!("magnet:?xt=urn:btih:{}&dn=é", h.to_uppercase())
+        );
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].added),
+            ("Unknown Title", Some(0.0))
+        );
+        assert_eq!(rows[1].magnet, format!("magnet:?xt=urn:btih:{h}é"));
     }
 }
