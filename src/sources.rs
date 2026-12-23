@@ -1,6 +1,7 @@
 //! Search sources: the result row, magnet links, and the plumbing every site shares.
 
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 mod sites;
 
@@ -534,6 +535,199 @@ pub async fn fetch_json(
     serde_json::from_str(&body).map_err(|e| fail(0, format!("{label} answered with bad JSON: {e}")))
 }
 
+// ---------------------------------------------------------------- registry
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Games,
+    Movies,
+    Tv,
+    Anime,
+}
+
+impl Group {
+    /// The CLI's `--category` names.
+    pub fn from_category(c: &str) -> Option<Group> {
+        match c {
+            "games" => Some(Group::Games),
+            "movies" => Some(Group::Movies),
+            "tv" => Some(Group::Tv),
+            "anime" => Some(Group::Anime),
+            _ => None,
+        }
+    }
+}
+
+/// The built-in sites, in the order "all" lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Fitgirl,
+    Yts,
+    TpbMovies,
+    Eztv,
+    TpbTv,
+    Nyaa,
+    Subsplease,
+    Bittorrented,
+}
+
+/// What the UI shows about a source.
+#[allow(dead_code)] // label, homepage and reports_health are for the TUI
+pub struct Info {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub homepage: &'static str,
+    /// False: 0 seeders means unknown, not dead.
+    pub reports_health: bool,
+    pub groups: &'static [Group],
+}
+
+impl Source {
+    pub const ALL: [Source; 8] = [
+        Source::Fitgirl,
+        Source::Yts,
+        Source::TpbMovies,
+        Source::Eztv,
+        Source::TpbTv,
+        Source::Nyaa,
+        Source::Subsplease,
+        Source::Bittorrented,
+    ];
+
+    pub fn info(self) -> Info {
+        use Group::*;
+        let (id, label, homepage, reports_health, groups): (_, _, _, _, &[Group]) = match self {
+            Source::Fitgirl => (
+                "fitgirl",
+                "FitGirl",
+                "https://fitgirl-repacks.site",
+                false,
+                &[Games],
+            ),
+            Source::Yts => ("yts", "YTS", "https://yts.mx", true, &[Movies]),
+            Source::TpbMovies => (
+                "tpb-movies",
+                "TPB",
+                "https://thepiratebay.org",
+                true,
+                &[Movies],
+            ),
+            Source::Eztv => ("eztv", "EZTV", "https://eztvx.to", true, &[Tv]),
+            Source::TpbTv => ("tpb-tv", "TPB", "https://thepiratebay.org", true, &[Tv]),
+            Source::Nyaa => ("nyaa", "Nyaa", "https://nyaa.si", true, &[Anime]),
+            Source::Subsplease => (
+                "subsplease",
+                "SubsPlease",
+                "https://subsplease.org",
+                false,
+                &[Anime],
+            ),
+            Source::Bittorrented => (
+                "bittorrented",
+                "BitTorrented",
+                "https://bittorrented.com",
+                true,
+                &[Movies, Tv],
+            ),
+        };
+        Info {
+            id,
+            label,
+            homepage,
+            reports_health,
+            groups,
+        }
+    }
+
+    /// The sources of a group, or all of them.
+    pub fn select(group: Option<Group>) -> Vec<Source> {
+        Source::ALL
+            .into_iter()
+            .filter(|s| group.is_none_or(|g| s.info().groups.contains(&g)))
+            .collect()
+    }
+
+    /// An empty query asks for the latest uploads.
+    pub async fn search(self, q: &str) -> Result<Vec<TorrentResult>, HttpError> {
+        let q = q.trim();
+        match self {
+            Source::Fitgirl => sites::fitgirl(q).await,
+            Source::Yts => sites::yts(q).await,
+            Source::TpbMovies => sites::tpb(q, "tpb-movies", sites::TPB_MOVIE_CATS, 207).await,
+            Source::Eztv => sites::eztv(q).await,
+            Source::TpbTv => sites::tpb(q, "tpb-tv", sites::TPB_TV_CATS, 208).await,
+            Source::Nyaa => sites::nyaa(q).await,
+            Source::Subsplease => sites::subsplease(q).await,
+            Source::Bittorrented => sites::bittorrented(q).await,
+        }
+    }
+}
+
+pub type Answer = (Source, Result<Vec<TorrentResult>, HttpError>);
+
+/// Asks every source at once; each answer arrives as soon as its source is
+/// done. Dropping the receiver cancels the searches still running.
+pub fn search(query: &str, sources: &[Source]) -> mpsc::UnboundedReceiver<Answer> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    for &source in sources {
+        let (tx, q) = (tx.clone(), query.to_string());
+        tokio::spawn(async move {
+            tokio::select! {
+                found = source.search(&q) => { let _ = tx.send((source, found)); }
+                _ = tx.closed() => {}
+            }
+        });
+    }
+    rx
+}
+
+// ---------------------------------------------------------------- merge and order
+
+/// One row per info hash, at its first position. The row with more seeders
+/// wins (a tie keeps the earlier one) and gains the loser's trackers.
+pub fn dedupe(rows: Vec<TorrentResult>) -> Vec<TorrentResult> {
+    let mut out: Vec<TorrentResult> = Vec::with_capacity(rows.len());
+    let mut at = std::collections::HashMap::<String, usize>::new();
+    for r in rows {
+        match at.get(&r.info_hash) {
+            Some(&i) => out[i] = merge(out[i].clone(), r),
+            None => {
+                at.insert(r.info_hash.clone(), out.len());
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn merge(a: TorrentResult, b: TorrentResult) -> TorrentResult {
+    let (win, lost) = if b.seeders > a.seeders {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    TorrentResult {
+        magnet: if win.magnet.is_empty() {
+            lost.magnet
+        } else {
+            merge_magnet_trackers(&win.magnet, &[&lost.magnet])
+        },
+        num_files: win.num_files.or(lost.num_files),
+        added: win.added.or(lost.added),
+        ..win
+    }
+}
+
+/// Most seeders first, then newest. Stable.
+pub fn default_order(rows: &mut [TorrentResult]) {
+    rows.sort_by(|a, b| {
+        let added = |r: &TorrentResult| r.added.unwrap_or(0.0);
+        b.seeders
+            .cmp(&a.seeders)
+            .then(added(b).total_cmp(&added(a)))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +807,65 @@ mod tests {
             query(&[("q", "dune part two"), ("c", "0_0")]),
             "q=dune+part+two&c=0_0"
         );
+    }
+
+    #[test]
+    fn dedupe_and_order() {
+        let h = "a".repeat(40);
+        let row = |source, seeders, added| TorrentResult {
+            seeders,
+            added,
+            ..TorrentResult::new(source, h.clone(), source.to_string())
+        };
+        let mut eztv = row("eztv", 5, None);
+        eztv.magnet = format!("magnet:?xt=urn:btih:{h}&tr=udp%3A%2F%2Fextra");
+        let mut nyaa = row("nyaa", 5, Some(10.0));
+        nyaa.num_files = Some(3);
+        let other = TorrentResult {
+            seeders: 1,
+            ..TorrentResult::new("yts", "b".repeat(40), "b".into())
+        };
+
+        // A tie keeps the earlier row and takes what it lacks from the later one.
+        let out = dedupe(vec![eztv.clone(), other.clone(), nyaa.clone()]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].source, out[0].num_files, out[0].added),
+            ("eztv", Some(3), Some(10.0))
+        );
+        assert!(out[0].magnet.contains("extra") && out[0].magnet.contains("opentrackr"));
+        assert_eq!(out[1].source, "yts");
+
+        // More seeders wins, keeping the first row's position.
+        let out = dedupe(vec![nyaa.clone(), other.clone(), row("tpb-tv", 9, None)]);
+        assert_eq!(
+            (out[0].source, out[0].seeders, out[0].added),
+            ("tpb-tv", 9, Some(10.0))
+        );
+
+        let mut rows = vec![
+            other,
+            row("x", 5, None),
+            row("y", 5, Some(3.0)),
+            row("z", 7, None),
+        ];
+        default_order(&mut rows);
+        let order: Vec<_> = rows.iter().map(|r| r.source).collect();
+        assert_eq!(order, ["z", "y", "x", "yts"]);
+    }
+
+    #[test]
+    fn registry() {
+        let ids = |g| {
+            Source::select(Group::from_category(g))
+                .into_iter()
+                .map(|s| s.info().id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("movies"), ["yts", "tpb-movies", "bittorrented"]);
+        assert_eq!(ids("tv"), ["eztv", "tpb-tv", "bittorrented"]);
+        assert_eq!(ids("anime"), ["nyaa", "subsplease"]);
+        assert_eq!(ids("games"), ["fitgirl"]);
+        assert_eq!(ids("all").len(), 8);
     }
 }
