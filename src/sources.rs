@@ -297,9 +297,10 @@ fn digits(s: &str) -> Option<i64> {
     (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())).then(|| s.parse().ok())?
 }
 
-// Howard Hinnant's days_from_civil.
+// Howard Hinnant's days_from_civil. Years past what a JS Date holds are
+// refused, which also keeps the arithmetic below from overflowing.
 fn days(y: i64, m: i64, d: i64) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y.abs() > 275_760 {
         return None;
     }
     let y = if m <= 2 { y - 1 } else { y };
@@ -815,6 +816,13 @@ mod tests {
             parse_date("Sun, 22 Dec 2024 17:31:02 +0000")
         );
         assert_eq!(parse_date("not a date"), None);
+        // A year no Date can hold must not overflow the day arithmetic.
+        assert_eq!(
+            parse_date("Sun, 22 Dec 9223372036854775807 17:31:02 GMT"),
+            None
+        );
+        assert_eq!(parse_date("Sun, 22 Dec 275761 00:00:00 GMT"), None);
+        assert!(parse_date("Sun, 22 Dec 200000 00:00:00 GMT").is_some());
         assert_eq!(parse_date(""), None);
 
         // Hostile text must not panic on a non-char-boundary slice.
