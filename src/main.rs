@@ -15,7 +15,10 @@ usage:
   torlnk update                  replace this binary with the latest release
 
 state: ~/.config/torlnk and ~/.local/share/torlnk (Linux);
-TORLNK_STATE_DIR moves both under one folder.";
+TORLNK_STATE_DIR moves both under one folder.
+
+privacy: TORLNK_PROXY=socks5://host:port (or \"proxy\" in config.json) sends
+every connection through a SOCKS5 proxy. See the README's Privacy section.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]

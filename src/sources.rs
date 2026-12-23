@@ -445,10 +445,11 @@ fn fail(status: u16, message: String) -> HttpError {
 fn client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .expect("the TLS backend loads")
+        let mut b = reqwest::Client::builder().user_agent(USER_AGENT);
+        if let Some(p) = crate::config::proxy() {
+            b = b.proxy(reqwest::Proxy::all(p).expect("config::proxy validated it"));
+        }
+        b.build().expect("the TLS backend loads")
     })
 }
 
@@ -547,6 +548,23 @@ pub async fn fetch_text(
         ));
     }
     res.text().await.map_err(|e| fail(0, e.to_string()))
+}
+
+/// A .torrent file fetched through the same client, so through the proxy when one is set.
+pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, HttpError> {
+    let res = get(url, 1, false).await?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(fail(
+            status.as_u16(),
+            format!("the .torrent link returned {}", status.as_u16()),
+        ));
+    }
+    Ok(res
+        .bytes()
+        .await
+        .map_err(|e| fail(0, e.to_string()))?
+        .to_vec())
 }
 
 pub async fn fetch_json(
