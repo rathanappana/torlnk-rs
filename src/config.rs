@@ -19,15 +19,24 @@ fn var(name: &str) -> Option<OsString> {
     env::var_os(name).filter(|v| !v.is_empty())
 }
 
-fn home_in(get: Env) -> PathBuf {
-    get("HOME")
-        .map(PathBuf::from)
-        // ponytail: no home at all only happens in stripped containers; temp keeps paths absolute.
-        .unwrap_or_else(env::temp_dir)
+/// Print why torlnk cannot start safely, and stop.
+fn die(msg: &str) -> ! {
+    eprintln!("torlnk: {msg}");
+    std::process::exit(2)
+}
+
+/// Without a home folder there is no private place for state. The shared temp
+/// folder is not one: another user could plant a config there, proxy included.
+fn no_home() -> PathBuf {
+    die("HOME is not set; set it, or point TORLNK_STATE_DIR at a private folder")
+}
+
+fn home_in(get: Env) -> Option<PathBuf> {
+    get("HOME").map(PathBuf::from)
 }
 
 fn home() -> PathBuf {
-    home_in(&var)
+    home_in(&var).unwrap_or_else(no_home)
 }
 
 /// (config dir, data dir), as env-paths("torlnk", { suffix: "" }) gives them.
@@ -36,12 +45,12 @@ fn base_dirs_in(get: Env, os: &str) -> (PathBuf, PathBuf) {
         let dir = PathBuf::from(dir);
         return (dir.join("config"), dir.join("data"));
     }
-    let home = home_in(get);
+    let home = || home_in(get).unwrap_or_else(no_home);
     let or_home =
-        |v: &str, fallback: &str| get(v).map_or_else(|| home.join(fallback), PathBuf::from);
+        |v: &str, fallback: &str| get(v).map_or_else(|| home().join(fallback), PathBuf::from);
     match os {
         "macos" => {
-            let lib = home.join("Library");
+            let lib = home().join("Library");
             (
                 lib.join("Preferences").join(APP),
                 lib.join("Application Support").join(APP),
@@ -143,19 +152,57 @@ pub fn proxy() -> Option<String> {
             if cfg!(test) {
                 return None;
             }
-            let raw = var("TORLNK_PROXY")
-                .map(|v| v.to_string_lossy().into_owned())
+            let env = |n| var(n).map(|v| v.to_string_lossy().into_owned());
+            let file = config_file();
+            let text = match fs::read(&file) {
+                Ok(bytes) => {
+                    // It may hold the proxy password; a hand-made file is often 0644.
+                    #[cfg(unix)]
+                    let _ = fs::set_permissions(
+                        &file,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                    );
+                    Some(decode(&bytes))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => die(&format!("cannot read {}: {e}", file.display())),
+            };
+            let raw = env("TORLNK_PROXY")
+                .map(Ok)
+                .or_else(|| config_proxy(text.as_ref().map(|t| t.as_deref())).transpose())
+                // The usual variable for a SOCKS proxy. Without this, the search
+                // requests would honour it and the torrent traffic would not.
                 .or_else(|| {
-                    let text = decode(&fs::read(config_file()).ok()?)?;
-                    let v: Value = serde_json::from_str(&text).ok()?;
-                    v["proxy"].as_str().map(String::from)
-                });
-            parse_proxy(raw.as_deref().unwrap_or("")).unwrap_or_else(|e| {
-                eprintln!("torlnk: {e}");
-                std::process::exit(2)
-            })
+                    ["ALL_PROXY", "all_proxy"]
+                        .into_iter()
+                        .find_map(env)
+                        .filter(|p| p.trim_start().starts_with("socks5"))
+                        .map(Ok)
+                })
+                .transpose()
+                .and_then(|raw| parse_proxy(raw.as_deref().unwrap_or("")));
+            raw.unwrap_or_else(|e| die(&format!("{e} (config: {})", file.display())))
         })
         .clone()
+}
+
+/// The `"proxy"` value of config.json. `None` is "no file", `Some(None)` is a
+/// file that is not text.
+///
+/// A file that cannot be understood is an error, not "no proxy": the user may
+/// have set one in it, and connecting directly would betray that.
+fn config_proxy(text: Option<Option<&str>>) -> Result<Option<String>, String> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let unreadable = "config.json is not valid JSON, so its proxy setting is unknown; \
+                      fix or remove the file";
+    let v: Value = serde_json::from_str(text.ok_or(unreadable)?).map_err(|_| unreadable)?;
+    match &v["proxy"] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err("\"proxy\" in config.json must be text, like \"socks5://host:port\"".into()),
+    }
 }
 
 /// `socks5://[user:pass@]host:port`, normalised to `socks5h://` so that host
@@ -227,11 +274,21 @@ fn save_to(path: &Path, cfg: &Config) -> io::Result<()> {
 /// Write via a temp file and rename, so a crash never leaves half a file.
 pub fn write_json_atomic(path: &Path, value: &Value) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        private_dir(dir)?;
     }
     let tmp = path.with_extension("tmp");
     write_private(&tmp, &serde_json::to_vec_pretty(value)?)?;
     fs::rename(tmp, path)
+}
+
+/// Create a state folder that only its owner can enter, and tighten one that
+/// exists. librqbit writes its own files (session, DHT table) with default
+/// permissions; a closed folder covers those too.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
 }
 
 /// Owner-only on unix: tracker URLs in these files can carry passkeys.
@@ -242,6 +299,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts.open(path)?;
+    // The mode above only applies to a new file; tighten one that existed.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     f.write_all(bytes)?;
     // Flushed before the rename, or a power cut can leave a renamed but empty file.
     f.sync_all()
@@ -316,10 +376,51 @@ mod tests {
     }
 
     #[test]
-    fn home_and_fallback() {
-        assert_eq!(home_in(&env_of(&[("HOME", "/h")])), PathBuf::from("/h"));
-        assert_eq!(home_in(&env_of(&[("HOME", "")])), env::temp_dir());
-        assert_eq!(home_in(&env_of(&[])), env::temp_dir());
+    fn home_is_never_guessed() {
+        assert_eq!(home_in(&env_of(&[("HOME", "/h")])), Some("/h".into()));
+        assert_eq!(home_in(&env_of(&[("HOME", "")])), None);
+        assert_eq!(
+            home_in(&env_of(&[])),
+            None,
+            "no fallback to a shared folder"
+        );
+    }
+
+    #[test]
+    fn unreadable_config_is_an_error_not_no_proxy() {
+        assert_eq!(config_proxy(None), Ok(None), "no file");
+        assert_eq!(config_proxy(Some(Some("{}"))), Ok(None));
+        assert_eq!(config_proxy(Some(Some(r#"{"proxy":null}"#))), Ok(None));
+        assert_eq!(
+            config_proxy(Some(Some(r#"{"proxy":"socks5://h:1"}"#))),
+            Ok(Some("socks5://h:1".into()))
+        );
+        for bad in [
+            Some(r#"{"proxy":"socks5://h:1""#),
+            Some(r#"{"proxy":1080}"#),
+            Some(r#"{"proxy":["socks5://h:1"]}"#),
+            Some(""),
+            None,
+        ] {
+            assert!(config_proxy(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_folders_and_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("torlnk-private-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let file = dir.join("f");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        private_dir(&dir).unwrap();
+        write_private(&file, b"new").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

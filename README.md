@@ -124,6 +124,9 @@ latest uploads.
 - `tab` moves between the sidebar and the list.
 - In Downloads and Seeding, `p` pauses or resumes and `c` cancels or stops.
 - `o` changes the default download folder.
+- Every torrent goes into its own subfolder of the download folder.
+  torlnk never writes into files that already exist; move them or
+  pick another folder if it says so.
 - `?` lists every key.
 
 | Category | Sources |
@@ -179,6 +182,22 @@ Finished downloads keep seeding until you stop them in the Seeding tab.
 
 torlnk sends no telemetry, and it has no account or analytics.
 
+**On by default, nothing to set**
+
+- Sites get the name `torlnk` as User-Agent: no version and no link.
+  Peers and trackers see the torrent engine's standard name.
+- Search requests use https only, redirects included, and send no
+  Referer.
+- Text from sites and torrents is stripped of control characters and
+  invisible direction marks before it is shown or copied.
+- A torrent cannot write outside its own subfolder, and cannot replace
+  a file that is already there.
+- The settings and state folders are readable only by you.
+- UPnP port mapping and local network discovery are off.
+
+BitTorrent traffic itself is not encrypted, so your internet provider
+can see that you use it. The engine has no protocol encryption.
+
 **SOCKS5 proxy**
 
 Set a proxy to hide your IP address from sites, trackers and peers. Use
@@ -201,9 +220,14 @@ With a proxy set:
 - Everything that cannot go through a SOCKS5 proxy is off, because it
   would show your real address: DHT, UDP trackers and incoming
   connections.
-- A proxy setting that is wrong stops torlnk with an error. It never
-  falls back to a direct connection. If the proxy is down, nothing
-  connects.
+- A proxy setting that is wrong stops torlnk with an error, and so does
+  a `config.json` that cannot be read. It never falls back to a direct
+  connection. If the proxy is down, nothing connects.
+- Only `http://` and `https://` trackers are used. Every torrent is
+  rebuilt from its hash, name and those trackers, so nothing hidden in
+  a link or file can reach another kind of tracker.
+- If `ALL_PROXY` holds a `socks5://` address, torlnk uses it the same
+  way.
 
 What it costs:
 
