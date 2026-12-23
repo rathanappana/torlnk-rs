@@ -8,6 +8,8 @@ use std::io::Write;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT_MS: u64 = 45_000;
+/// After the timeout, answers already on their way get this long to land.
+const SETTLE_GRACE_MS: u64 = 1_000;
 // The Node build's setTimeout ceiling; kept so both print the same "timed out after" text.
 const MAX_TIMEOUT_MS: u64 = (1 << 31) - 1;
 
@@ -131,7 +133,8 @@ pub async fn run(args: &[String]) -> i32 {
     let mut answers: Vec<Option<Result<Vec<TorrentResult>, HttpError>>> =
         picked.iter().map(|_| None).collect();
     let mut rx = sources::search(&query, &picked);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(timeout_ms + SETTLE_GRACE_MS);
     while let Ok(Some((source, found))) = tokio::time::timeout_at(deadline, rx.recv()).await {
         let i = picked
             .iter()

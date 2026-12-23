@@ -1,7 +1,7 @@
 //! One fetch and one pure parser per site. The parsers are what the tests pin.
 
 use super::{
-    HttpError, TorrentResult, euri, fetch_json, fetch_text, normalize_info_hash, parse_date,
+    HttpError, TorrentResult, euri, fail, fetch_json, fetch_text, normalize_info_hash, parse_date,
     parse_magnet, parse_size, query,
 };
 use serde_json::Value;
@@ -162,7 +162,8 @@ async fn eztv_page(params: String, retries: u32) -> Result<Vec<Value>, HttpError
 }
 
 /// Runs every future at once and hands back the outputs in order.
-async fn all<F>(futs: impl Iterator<Item = F>) -> Vec<F::Output>
+/// A task that panicked comes back as an `HttpError` with status 0.
+async fn all<F>(futs: impl Iterator<Item = F>) -> Vec<Result<F::Output, HttpError>>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -170,7 +171,10 @@ where
     let tasks: Vec<_> = futs.map(tokio::spawn).collect();
     let mut out = Vec::with_capacity(tasks.len());
     for t in tasks {
-        out.push(t.await.expect("a search task panicked"));
+        out.push(
+            t.await
+                .map_err(|e| fail(0, format!("search task failed: {e}"))),
+        );
     }
     out
 }
@@ -184,14 +188,18 @@ async fn eztv_recent() -> Result<Vec<Value>, HttpError> {
     }
     let pages = all((1..=10).map(|p| eztv_page(format!("page={p}"), if p == 1 { 1 } else { 0 })));
     let mut rows = vec![];
+    let mut complete = true;
     for (i, page) in pages.await.into_iter().enumerate() {
-        match page {
+        match page.and_then(|p| p) {
             Ok(page) => rows.extend(page),
             Err(e) if i == 0 => return Err(e),
-            Err(_) => {}
+            Err(_) => complete = false,
         }
     }
-    *EZTV_RECENT.lock().unwrap() = Some((Instant::now(), rows.clone()));
+    // A partial index is served but not cached, so the next search retries.
+    if complete {
+        *EZTV_RECENT.lock().unwrap() = Some((Instant::now(), rows.clone()));
+    }
     Ok(rows)
 }
 
@@ -230,7 +238,8 @@ pub async fn eztv(q: &str) -> Found {
     .await;
     for show in catalogues {
         rows.extend(
-            show.unwrap_or_default()
+            show.and_then(|s| s)
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|t| eztv_matches(t, &tokens)),
         );
@@ -448,6 +457,7 @@ fn bittorrented_parse(v: &Value) -> Vec<TorrentResult> {
 
 const FITGIRL: &str = "https://fitgirl-repacks.site";
 const WP_FEED_PAGE_SIZE: usize = 10;
+const DEEP_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn feed_url(base: &str, q: &str, page: u32) -> String {
     let url = if q.is_empty() {
@@ -472,11 +482,16 @@ pub async fn fitgirl(q: &str) -> Found {
     }
     let deeper = all((2..=3).map(|p| {
         let url = feed_url(FITGIRL, q, p);
-        async move { fetch_text(&url, 2, LABEL, false).await }
+        // Bounded so slow deep pages can't hold page 1's rows past the deadline.
+        async move {
+            tokio::time::timeout(DEEP_PAGE_TIMEOUT, fetch_text(&url, 2, LABEL, false))
+                .await
+                .unwrap_or_else(|_| Err(fail(0, format!("{LABEL} timed out"))))
+        }
     }));
     let mut seen: Vec<String> = rows.iter().map(|r| r.info_hash.clone()).collect();
     for page in deeper.await {
-        for r in rss_parse(&page.unwrap_or_default(), "fitgirl") {
+        for r in rss_parse(&page.and_then(|p| p).unwrap_or_default(), "fitgirl") {
             if !seen.contains(&r.info_hash) {
                 seen.push(r.info_hash.clone());
                 rows.push(r);
@@ -525,6 +540,17 @@ fn rss_parse(xml: &str, source: &'static str) -> Vec<TorrentResult> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn all_turns_a_panic_into_an_error() {
+        let out = all([0, 1].into_iter().map(|i| async move {
+            assert!(i == 0, "boom");
+            i
+        }))
+        .await;
+        assert_eq!(out[0].as_ref().ok(), Some(&0));
+        assert_eq!(out[1].as_ref().map_err(|e| e.status).err(), Some(0));
+    }
 
     fn parse(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
