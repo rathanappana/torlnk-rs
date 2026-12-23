@@ -25,7 +25,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks"] }
 ratatui = "0.30"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [profile.release]
 # Integer overflow stops the program instead of wrapping silently.
