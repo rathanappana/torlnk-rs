@@ -318,10 +318,9 @@ fn clock(t: &str) -> Option<f64> {
     let sec = match p.next() {
         None => 0.0,
         Some(s) => {
-            let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
-            if !frac.is_empty() {
-                digits(frac)?;
-            }
+            // "10:00:00." has no fraction, and JS refuses it.
+            let (whole, frac) = s.split_once('.').unwrap_or((s, "0"));
+            digits(frac)?;
             digits(whole)? as f64 + format!("0.{frac}0").parse::<f64>().ok()?
         }
     };
@@ -816,6 +815,7 @@ mod tests {
             parse_date("Sun, 22 Dec 2024 17:31:02 +0000")
         );
         assert_eq!(parse_date("not a date"), None);
+        assert_eq!(parse_date("2026-12-03T20:33:27.Z"), None);
         // A year no Date can hold must not overflow the day arithmetic.
         assert_eq!(
             parse_date("Sun, 22 Dec 9223372036854775807 17:31:02 GMT"),
