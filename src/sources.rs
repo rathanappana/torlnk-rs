@@ -414,7 +414,7 @@ fn rfc2822_date(s: &str) -> Option<f64> {
 
 // Names this build and where it lives, from Cargo.toml, so site operators can find us.
 const USER_AGENT: &str = concat!(
-    "torlink/",
+    "torlnk/",
     env!("CARGO_PKG_VERSION"),
     " (+",
     env!("CARGO_PKG_REPOSITORY"),

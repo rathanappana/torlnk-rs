@@ -155,7 +155,7 @@ pub async fn run(engine: Engine, cfg: Config, add: Option<String>) -> std::io::R
     tokio::spawn(async move {
         if let Some(tag) = crate::update::check().await {
             let _ = tx.send(Note::Text(format!(
-                "torlink {tag} is out: quit and run `torlnk update`"
+                "torlnk {tag} is out: quit and run `torlnk update`"
             )));
         }
     });
@@ -717,7 +717,7 @@ impl App {
                 Span::styled("❯ ", Style::new().fg(ACCENT)),
                 hint,
             ]))
-            .block(block("torlink", self.focus == Focus::Search)),
+            .block(block("torlnk", self.focus == Focus::Search)),
             top,
         );
 
@@ -1132,7 +1132,7 @@ mod tests {
 
     fn app() -> App {
         App::new(Config {
-            download_dir: PathBuf::from("/nonexistent/torlink-test"),
+            download_dir: PathBuf::from("/nonexistent/torlnk-test"),
             trackers: vec![],
             square_corners: false,
         })
@@ -1460,7 +1460,7 @@ mod tests {
         press(&mut a, KeyCode::Char(' '));
         press(&mut a, KeyCode::Char('D'));
         assert!(
-            matches!(&a.prompt, Some(Prompt { kind: PromptKind::DownloadTo(m), text }) if m.len() == 1 && text == "/nonexistent/torlink-test")
+            matches!(&a.prompt, Some(Prompt { kind: PromptKind::DownloadTo(m), text }) if m.len() == 1 && text == "/nonexistent/torlnk-test")
         );
         // Esc keeps the marks for another try.
         press(&mut a, KeyCode::Esc);
@@ -1625,7 +1625,7 @@ mod tests {
         let mut a = downloads();
         let s = screen(&mut a, 80, 24);
         for want in [
-            "torlink",
+            "torlnk",
             "Browse",
             "Downloads 2",
             "Seeding 1",

@@ -1,6 +1,7 @@
-//! Where torlink keeps its state, and config.json.
+//! Where torlnk keeps its state, and config.json.
 //!
-//! Paths match the Node version's env-paths layout so both read the same files.
+//! Platform folders laid out as env-paths lays them (XDG, Library, AppData), named torlnk.
+//! The port keeps its own folders, so it can sit beside the Node torlink.
 
 use serde_json::{Map, Value};
 use std::env;
@@ -9,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const APP: &str = "torlink";
+const APP: &str = "torlnk";
 
 /// An environment lookup that treats an empty variable as unset, as env-paths does.
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
@@ -36,9 +37,9 @@ fn home() -> PathBuf {
     home_in(&var, env::consts::OS)
 }
 
-/// (config dir, data dir), as env-paths("torlink", { suffix: "" }) gives them.
+/// (config dir, data dir), as env-paths("torlnk", { suffix: "" }) gives them.
 fn base_dirs_in(get: Env, os: &str) -> (PathBuf, PathBuf) {
-    if let Some(dir) = get("TORLINK_STATE_DIR") {
+    if let Some(dir) = get("TORLNK_STATE_DIR") {
         let dir = PathBuf::from(dir);
         return (dir.join("config"), dir.join("data"));
     }
@@ -159,7 +160,7 @@ fn load_from(path: &Path) -> Config {
 
 static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Save the fields torlink owns, keeping any keys written by hand (indexers, seasonal...).
+/// Save the fields torlnk owns, keeping any keys written by hand (indexers, seasonal...).
 /// A file that does not parse is set aside as config.json.invalid before it is replaced.
 pub fn save(cfg: &Config) -> io::Result<()> {
     save_to(&config_file(), cfg)
@@ -220,7 +221,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let d = env::temp_dir().join(format!("torlink-cfg-{name}-{}", std::process::id()));
+        let d = env::temp_dir().join(format!("torlnk-cfg-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -239,10 +240,7 @@ mod tests {
         let e = env_of(&[("HOME", "/h")]);
         assert_eq!(
             base_dirs_in(&e, "linux"),
-            (
-                "/h/.config/torlink".into(),
-                "/h/.local/share/torlink".into()
-            )
+            ("/h/.config/torlnk".into(), "/h/.local/share/torlnk".into())
         );
         let e = env_of(&[
             ("HOME", "/h"),
@@ -251,12 +249,12 @@ mod tests {
         ]);
         assert_eq!(
             base_dirs_in(&e, "linux"),
-            ("/c/torlink".into(), "/h/.local/share/torlink".into()),
+            ("/c/torlnk".into(), "/h/.local/share/torlnk".into()),
             "an empty XDG var falls back to home"
         );
         let e = env_of(&[
             ("HOME", "/h"),
-            ("TORLINK_STATE_DIR", "/s"),
+            ("TORLNK_STATE_DIR", "/s"),
             ("XDG_CONFIG_HOME", "/c"),
         ]);
         assert_eq!(
@@ -272,8 +270,8 @@ mod tests {
         assert_eq!(
             base_dirs_in(&e, "macos"),
             (
-                "/h/Library/Preferences/torlink".into(),
-                "/h/Library/Application Support/torlink".into()
+                "/h/Library/Preferences/torlnk".into(),
+                "/h/Library/Application Support/torlnk".into()
             )
         );
         let e = env_of(&[
@@ -285,8 +283,8 @@ mod tests {
         assert_eq!(
             base_dirs_in(&e, "windows"),
             (
-                "/r/torlink/Config".into(),
-                "/u/AppData/Local/torlink/Data".into()
+                "/r/torlnk/Config".into(),
+                "/u/AppData/Local/torlnk/Data".into()
             ),
             "USERPROFILE first on Windows; empty LOCALAPPDATA falls back"
         );
@@ -361,7 +359,7 @@ mod tests {
         assert_eq!(v["trackers"][0], "udp://t");
         assert_eq!(
             v["corners"], "square",
-            "hand-set keys torlink reads are kept too"
+            "hand-set keys torlnk reads are kept too"
         );
         assert!(!path.with_extension("tmp").exists());
         #[cfg(unix)]
