@@ -334,10 +334,10 @@ fn offset(z: &str) -> Option<i64> {
         b'-' => -1,
         _ => return None,
     };
-    let d = z[1..].replace(':', "");
+    let d = z.get(1..)?.replace(':', "");
     let (h, m) = match d.len() {
         2 => (digits(&d)?, 0),
-        4 => (digits(&d[..2])?, digits(&d[2..])?),
+        4 => (digits(d.get(..2)?)?, digits(d.get(2..)?)?),
         _ => return None,
     };
     Some(sign * (h * 3600 + m * 60))
@@ -348,15 +348,19 @@ fn iso_date(s: &str) -> Option<f64> {
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let day = days(digits(&s[..4])?, digits(&s[5..7])?, digits(&s[8..10])?)?;
-    let rest = &s[10..];
+    let day = days(
+        digits(s.get(..4)?)?,
+        digits(s.get(5..7)?)?,
+        digits(s.get(8..10)?)?,
+    )?;
+    let rest = s.get(10..)?;
     let (secs, off) = if rest.is_empty() {
         (0.0, 0)
     } else {
         if !matches!(b[10], b'T' | b't' | b' ') {
             return None;
         }
-        let t = &rest[1..];
+        let t = rest.get(1..)?;
         if let Some(t) = t.strip_suffix(['Z', 'z']) {
             (clock(t)?, 0)
         } else if let Some(i) = t.rfind(['+', '-']) {
@@ -385,11 +389,24 @@ fn rfc2822_date(s: &str) -> Option<f64> {
     let m = MONTHS.iter().position(|x| *x == mon)? as i64 + 1;
     let off = match zone {
         [] => 0,
-        [z] if ["gmt", "ut", "utc", "z"].contains(&z.to_ascii_lowercase().as_str()) => 0,
-        [z] => offset(z)?,
+        [z] => match z.to_ascii_uppercase().as_str() {
+            "GMT" | "UT" | "UTC" | "Z" => 0,
+            "EDT" => -4 * 3600,
+            "EST" | "CDT" => -5 * 3600,
+            "CST" | "MDT" => -6 * 3600,
+            "MST" | "PDT" => -7 * 3600,
+            "PST" => -8 * 3600,
+            _ => offset(z)?,
+        },
         _ => return None,
     };
-    let day = days(digits(y)?, m, digits(d)?)?;
+    // Two-digit years as JS Date.parse reads them.
+    let y = match digits(y)? {
+        y @ 0..50 => y + 2000,
+        y @ 50..100 => y + 1900,
+        y => y,
+    };
+    let day = days(y, m, digits(d)?)?;
     Some((day * 86400 - off) as f64 + clock(t)?)
 }
 
@@ -435,10 +452,11 @@ fn now_ms() -> u64 {
 
 fn parse_retry_after(v: &str) -> Option<u64> {
     let v = v.trim();
-    match digits(v) {
-        Some(n) => Some(n as u64 * 1000),
-        None => parse_date(v).map(|t| ((t * 1000.0) as u64).saturating_sub(now_ms())),
+    if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) {
+        // Too many digits for u64 is still "a very long wait".
+        return Some(v.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000));
     }
+    parse_date(v).map(|t| ((t * 1000.0) as u64).saturating_sub(now_ms()))
 }
 
 fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> std::time::Duration {
@@ -731,6 +749,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_after() {
+        assert_eq!(parse_retry_after("3"), Some(3000));
+        assert_eq!(parse_retry_after("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_retry_after("99999999999999999999999"), Some(u64::MAX));
+    }
+
+    #[test]
     fn magnet() {
         let m = build_magnet("abc123", "My Movie 2024");
         assert!(m.starts_with("magnet:?xt=urn:btih:abc123&dn=My%20Movie%202024&tr="));
@@ -791,6 +816,39 @@ mod tests {
         );
         assert_eq!(parse_date("not a date"), None);
         assert_eq!(parse_date(""), None);
+
+        // Hostile text must not panic on a non-char-boundary slice.
+        for bad in [
+            "2024-01-1é",
+            "2024-01-é",
+            "20é4-01-01",
+            "2024-01-01Té",
+            "Sun, 22 Dec 2024 17:31:02 +1é1",
+        ] {
+            assert_eq!(parse_date(bad), None, "{bad}");
+        }
+        // Two-digit years, as JS Date.parse reads them.
+        assert_eq!(
+            parse_date("Sun, 06 Nov 94 08:49:37 GMT"),
+            parse_date("Sun, 06 Nov 1994 08:49:37 GMT")
+        );
+        assert_eq!(
+            parse_date("Sun, 22 Dec 24 17:31:02 +0000"),
+            parse_date("Sun, 22 Dec 2024 17:31:02 +0000")
+        );
+        // US zone names.
+        assert_eq!(
+            parse_date("Sun, 22 Dec 2024 12:31:02 EST"),
+            parse_date("Sun, 22 Dec 2024 17:31:02 GMT")
+        );
+        assert_eq!(
+            parse_date("Sun, 22 Dec 2024 10:31:02 pdt"),
+            parse_date("Sun, 22 Dec 2024 17:31:02 GMT")
+        );
+        assert_eq!(
+            parse_date("Sun, 22 Dec 2024 11:31:02 CST"),
+            parse_date("Sun, 22 Dec 2024 17:31:02 GMT")
+        );
 
         assert_eq!(parse_size("1.4 GiB"), 1503238554);
         assert_eq!(parse_size("Size: 700 MB"), 700_000_000);
