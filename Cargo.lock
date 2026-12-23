@@ -2901,6 +2901,7 @@ name = "torlink"
 version = "0.1.0"
 dependencies = [
  "librqbit",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
