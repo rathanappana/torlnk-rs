@@ -198,11 +198,13 @@ impl Engine {
     }
 
     /// Forget a torrent. Files stay unless `delete_files`.
+    /// Forget a torrent. `delete_files` is a request, not an order: the files stay
+    /// if the torrent has every byte, decided here on the live stats at the last
+    /// moment, so no stale UI row can delete a finished download.
     pub async fn remove(&self, id: usize, delete_files: bool) -> Result<(), Error> {
-        Ok(self
-            .session
-            .delete(TorrentIdOrHash::Id(id), delete_files)
-            .await?)
+        let s = self.handle(id)?.stats();
+        let delete = delete_files && !s.finished && s.progress_bytes < s.total_bytes;
+        Ok(self.session.delete(TorrentIdOrHash::Id(id), delete).await?)
     }
 
     /// Every torrent in the session, oldest first. Records newly finished ones in history.
