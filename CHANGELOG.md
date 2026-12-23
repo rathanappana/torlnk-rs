@@ -21,6 +21,11 @@ First release of the Rust port of torlink.
   that carries every connection. DHT, UDP trackers and incoming
   connections are off while it is set, and a bad setting stops torlnk
   instead of connecting directly.
+- Safe defaults from a security review: https-only searches with
+  timeouts and size limits, sanitised names and magnets from sites,
+  one subfolder per torrent, no writing into existing files, and
+  owner-only settings and state folders.
+- Release binaries carry a build provenance attestation.
 - `torlnk update` installs the latest release, verified by sha256. A notice
   appears once a day when a newer release is out.
 - Keeps its own `torlnk` folders, so it installs beside the Node torlink.
