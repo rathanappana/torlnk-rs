@@ -1305,7 +1305,9 @@ mod tests {
         assert_eq!(count(&seen), 3);
         let head = seen.lock().unwrap()[0].clone();
         assert!(head.starts_with("get /path?q=x http/1.1\r\n"), "{head}");
-        assert!(head.contains("user-agent: torlink (+https://www.npmjs.com/package/torlnk)\r\n"));
+        // The test server lowercases the request head.
+        let ua = format!("user-agent: {}\r\n", USER_AGENT.to_lowercase());
+        assert!(head.contains(&ua), "{head}");
         assert!(!head.contains("accept: application/json"));
 
         // Out of retries: the last status, in Node's words.
