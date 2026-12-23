@@ -211,11 +211,108 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn env_of(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |k| {
+            vars.iter()
+                .find(|(n, v)| *n == k && !v.is_empty())
+                .map(|(_, v)| v.into())
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("torlink-cfg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn cfg(dir: &str) -> Config {
+        Config {
+            download_dir: dir.into(),
+            trackers: vec!["udp://t".into()],
+            square_corners: false,
+        }
+    }
+
+    #[test]
+    fn linux_paths_follow_xdg_then_home() {
+        let e = env_of(&[("HOME", "/h")]);
+        assert_eq!(
+            base_dirs_in(&e, "linux"),
+            (
+                "/h/.config/torlink".into(),
+                "/h/.local/share/torlink".into()
+            )
+        );
+        let e = env_of(&[
+            ("HOME", "/h"),
+            ("XDG_CONFIG_HOME", "/c"),
+            ("XDG_DATA_HOME", ""),
+        ]);
+        assert_eq!(
+            base_dirs_in(&e, "linux"),
+            ("/c/torlink".into(), "/h/.local/share/torlink".into()),
+            "an empty XDG var falls back to home"
+        );
+        let e = env_of(&[
+            ("HOME", "/h"),
+            ("TORLINK_STATE_DIR", "/s"),
+            ("XDG_CONFIG_HOME", "/c"),
+        ]);
+        assert_eq!(
+            base_dirs_in(&e, "linux"),
+            ("/s/config".into(), "/s/data".into()),
+            "the override wins on every OS"
+        );
+    }
+
+    #[test]
+    fn macos_and_windows_paths() {
+        let e = env_of(&[("HOME", "/h")]);
+        assert_eq!(
+            base_dirs_in(&e, "macos"),
+            (
+                "/h/Library/Preferences/torlink".into(),
+                "/h/Library/Application Support/torlink".into()
+            )
+        );
+        let e = env_of(&[
+            ("USERPROFILE", "/u"),
+            ("HOME", "/h"),
+            ("APPDATA", "/r"),
+            ("LOCALAPPDATA", ""),
+        ]);
+        assert_eq!(
+            base_dirs_in(&e, "windows"),
+            (
+                "/r/torlink/Config".into(),
+                "/u/AppData/Local/torlink/Data".into()
+            ),
+            "USERPROFILE first on Windows; empty LOCALAPPDATA falls back"
+        );
+    }
+
+    #[test]
+    fn home_order_and_fallback() {
+        let e = env_of(&[("USERPROFILE", "/u"), ("HOME", "/h")]);
+        assert_eq!(home_in(&e, "linux"), PathBuf::from("/h"));
+        assert_eq!(home_in(&e, "windows"), PathBuf::from("/u"));
+        let e = env_of(&[("HOME", ""), ("USERPROFILE", "/u")]);
+        assert_eq!(home_in(&e, "linux"), PathBuf::from("/u"));
+        assert_eq!(home_in(&env_of(&[]), "linux"), env::temp_dir());
+    }
+
     #[test]
     fn parse_falls_back_and_reads_fields() {
         let c = parse("not json");
         assert_eq!(c.download_dir, default_download_dir());
         assert!(c.trackers.is_empty());
+        assert!(!c.square_corners);
+
+        let c = parse(r#"{"downloadDir":"","trackers":"udp://a","corners":"round"}"#);
+        assert_eq!(c.download_dir, default_download_dir());
+        assert!(c.trackers.is_empty());
+        assert!(!c.square_corners);
 
         let c = parse(
             "{\"downloadDir\":\"/x\",\"trackers\":[\"udp://a\",\"\",3],\"corners\":\" Square\"}",
@@ -226,39 +323,98 @@ mod tests {
     }
 
     #[test]
-    fn save_keeps_unknown_keys() {
-        let dir = env::temp_dir().join(format!("torlink-cfg-{}", std::process::id()));
-        // SAFETY: only this test touches TORLINK_STATE_DIR.
-        unsafe { env::set_var("TORLINK_STATE_DIR", &dir) };
-        let path = config_file();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"indexers":[{"name":"x"}],"downloadDir":"/old"}"#).unwrap();
+    fn decode_handles_boms_and_rejects_garbage() {
+        let utf16 = |le: bool| -> Vec<u8> {
+            let bom = if le { [0xff, 0xfe] } else { [0xfe, 0xff] };
+            bom.into_iter()
+                .chain(
+                    "{\"é\":1}"
+                        .encode_utf16()
+                        .flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }),
+                )
+                .collect()
+        };
+        assert_eq!(decode(&utf16(true)).unwrap(), "{\"é\":1}");
+        assert_eq!(decode(&utf16(false)).unwrap(), "{\"é\":1}");
+        assert_eq!(decode("\u{feff}{}".as_bytes()).unwrap(), "{}");
+        assert_eq!(decode(b"").unwrap(), "");
+        assert_eq!(decode(&[0xff, 0xfe, 0x00, 0xd8]), None, "lone surrogate");
+        assert_eq!(decode(&[b'{', 0xc3, 0x28]), None, "invalid UTF-8");
+    }
 
-        save(&Config {
-            download_dir: "/new".into(),
-            trackers: vec![],
-            square_corners: false,
-        })
+    #[test]
+    fn save_merges_and_is_owner_only() {
+        let dir = scratch("merge");
+        let path = dir.join("sub/config.json");
+        save_to(&path, &cfg("/a")).unwrap();
+        assert_eq!(load_from(&path).download_dir, PathBuf::from("/a"));
+
+        fs::write(
+            &path,
+            r#"{"indexers":[{"name":"x"}],"downloadDir":"/old","corners":"square"}"#,
+        )
         .unwrap();
+        save_to(&path, &cfg("/new")).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["indexers"][0]["name"], "x");
         assert_eq!(v["downloadDir"], "/new");
+        assert_eq!(v["trackers"][0], "udp://t");
+        assert_eq!(
+            v["corners"], "square",
+            "hand-set keys torlink reads are kept too"
+        );
+        assert!(!path.with_extension("tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
+        fs::write(&path, "[1]").unwrap();
+        save_to(&path, &cfg("/b")).unwrap();
+        assert_eq!(
+            load_from(&path).download_dir,
+            PathBuf::from("/b"),
+            "valid non-object JSON is replaced, as in Node"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_reads_utf16_and_sets_aside_garbage() {
+        let dir = scratch("aside");
+        let path = dir.join("config.json");
         let utf16: Vec<u8> = [0xff, 0xfe]
             .into_iter()
             .chain("{\"x\":1}".encode_utf16().flat_map(u16::to_le_bytes))
             .collect();
         fs::write(&path, utf16).unwrap();
-        save(&load()).unwrap();
+        save_to(&path, &load_from(&path)).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["x"], 1, "UTF-16 config is read, not lost");
 
         fs::write(&path, "{broken").unwrap();
-        save(&load()).unwrap();
-        assert_eq!(
-            fs::read_to_string(path.with_extension("json.invalid")).unwrap(),
-            "{broken"
-        );
+        save_to(&path, &load_from(&path)).unwrap();
+        let aside = path.with_extension("json.invalid");
+        assert_eq!(fs::read_to_string(&aside).unwrap(), "{broken");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&aside).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Set-aside that cannot be written stops the save instead of losing the file.
+        fs::write(&path, "{broken again").unwrap();
+        fs::remove_file(&aside).unwrap();
+        fs::create_dir(&aside).unwrap();
+        assert!(save_to(&path, &cfg("/c")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken again");
         fs::remove_dir_all(dir).unwrap();
     }
 }
