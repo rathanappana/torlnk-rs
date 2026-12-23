@@ -1,6 +1,77 @@
 # torlink-rs
 
-A Rust port of [torlink](https://github.com/baairon/torlink): a terminal torrent
-finder and downloader. One static binary, no Node runtime.
+A Rust port of [torlink](https://github.com/baairon/torlink), the terminal
+torrent finder and downloader. It ships as one 13 MB binary with no Node
+runtime and no OpenSSL.
 
-Status: work in progress. See `docs/DECISIONS.md` for the design record.
+One search checks a short, curated list of sources at once. Whatever you
+pick downloads straight to your computer and then keeps seeding.
+
+## Install
+
+```sh
+cargo install --path .
+torlnk
+```
+
+## Use
+
+    torlnk                         open the TUI
+    torlnk <magnet|infohash|file>  open the TUI and add it
+    torlnk search <query> [--category games|movies|tv|anime] [--timeout 45s]
+                                   print one JSON document of merged results
+
+In the TUI, type a search and press Enter. An empty search browses the
+latest uploads.
+
+- `space` marks a row and `d` downloads the current or marked rows. `D`
+  sends them to another folder.
+- `z` hides dead torrents and `y` copies a magnet.
+- `m` takes a magnet link, an info hash or a `.torrent` path.
+- `tab` moves between the sidebar and the list.
+- In Downloads and Seeding, `p` pauses or resumes and `c` cancels or stops.
+- `o` changes the default download folder.
+- `?` lists every key.
+
+| Category | Sources |
+| --- | --- |
+| Games | FitGirl |
+| Movies | YTS, The Pirate Bay, BitTorrented |
+| TV | EZTV, The Pirate Bay, BitTorrented |
+| Anime | Nyaa, SubsPlease |
+
+## Compared with the Node version
+
+- **Shared:** `config.json`, including the default download folder and
+  extra trackers. Keys written by hand, such as `indexers` or
+  `"corners": "square"`, are kept.
+- **Separate:** the engine state, which lives in `<data dir>/rs`. The
+  torrent engine is [librqbit](https://github.com/ikatson/rqbit) instead
+  of webtorrent, so each version has its own queue.
+- **Not ported yet:**
+  - the headless daemons (`serve`, `watch`, `files`, `seed`, `attach`,
+    `--daemon`)
+  - custom feed indexers
+  - `--interface` binding
+  - `playlist.m3u`
+  - `.torrent` export
+  - sort and filter cycling
+- **Left out on purpose:** Node-only workarounds (webrtc stubs, boot
+  guard, update checker) and the seasonal snow.
+
+See `docs/DECISIONS.md` for why. `docs/sources-spec.md` records how each
+source is parsed.
+
+## Develop
+
+    cargo test                          # offline tests
+    cargo test -- --ignored             # live download test (network)
+    cargo run -- search dune            # live search
+
+Set `TORLINK_STATE_DIR` to keep all state under one throwaway folder.
+
+## Privacy
+
+Your files stay on your disk. Nothing goes through a central server:
+torlink talks only to the sources you search and to the torrent network.
+Finished downloads keep seeding until you stop them in the Seeding tab.
