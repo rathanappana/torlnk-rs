@@ -259,9 +259,12 @@ impl App {
                 .list
                 .selected()
                 .and_then(|i| self.visible_results().get(i).map(|r| r.info_hash.clone()));
+            // The cursor tracks a result only while results are on screen.
+            let on_results = matches!(self.section(), Section::Category(_));
             self.results = sources::dedupe(std::mem::take(&mut self.results));
             sources::default_order(&mut self.results);
             if let Some(h) = at {
+                .filter(|_| on_results)
                 let i = self.visible_results().iter().position(|r| r.info_hash == h);
                 self.list.select(i.or(Some(0)));
             }
