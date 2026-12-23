@@ -561,10 +561,13 @@ impl App {
                     }),
                     // An unfinished download's partial files go with it; a seed's files stay.
                     (KeyCode::Char('c'), Row::Live(i)) => self.spawn(async move {
-                        // Delete only bytes this download was still fetching: never while
-                        // files are being checked, after a failure, or once every byte is in.
-                        let partial = matches!(i.state, State::Downloading | State::Paused)
-                            && i.done_bytes < i.total_bytes;
+                        // The row on screen is up to a tick old: decide on a fresh read, so a
+                        // download that finished since then keeps its files.
+                        let partial = engine
+                            .items()
+                            .iter()
+                            .find(|f| f.id == i.id && f.info_hash == i.info_hash)
+                            .is_some_and(|f| deletes_files(f, &engine.history()));
                         engine.remove(i.id, partial).await?;
                         Ok(format!(
                             "{} {}",
@@ -908,6 +911,15 @@ impl App {
 fn done(i: &Item) -> bool {
     i.state == State::Seeding
         || (i.state == State::Paused && i.total_bytes > 0 && i.done_bytes == i.total_bytes)
+}
+
+/// Whether cancelling `i` deletes its files. Only bytes a download was still fetching go:
+/// never while files are being checked, after a failure, once every byte is in, or for a
+/// torrent that already finished once (its files are the user's, even if some went missing).
+fn deletes_files(i: &Item, history: &[HistoryItem]) -> bool {
+    matches!(i.state, State::Downloading | State::Paused)
+        && i.done_bytes < i.total_bytes
+        && !history.iter().any(|h| h.info_hash == i.info_hash)
 }
 
 fn source_of(r: &TorrentResult) -> Source {
