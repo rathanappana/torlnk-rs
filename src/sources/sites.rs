@@ -526,7 +526,9 @@ fn rss_parse(xml: &str, source: &'static str) -> Vec<TorrentResult> {
             if hash.is_empty() {
                 return None;
             }
-            let title = between(item, "<title>", "</title>").filter(|t| !t.contains('\n'));
+            // JS `.` stops at every line terminator, not only \n.
+            let title = between(item, "<title>", "</title>")
+                .filter(|t| !t.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
             let date = between(item, "<pubDate>", "</pubDate>").unwrap_or("");
             Some(TorrentResult {
                 info_hash: normalize_info_hash(hash),
@@ -723,5 +725,19 @@ mod tests {
         assert_eq!(rows[0].name, "Game - Deluxe");
         assert_eq!(rows[0].added, parse_date("2026-06-30"));
         assert_eq!((rows[1].added, rows[1].seeders), (Some(0.0), 0));
+
+        // A title split over lines is no title, as JS `.` does not cross any
+        // line terminator.
+        let hash = "c".repeat(40);
+        for title in ["a\nb", "a\r\nb", "a\rb", "a\u{2028}b"] {
+            let xml = format!(
+                r#"<item><title>{title}</title><a href="magnet:?xt=urn:btih:{hash}">m</a></item>"#
+            );
+            assert_eq!(
+                rss_parse(&xml, "fitgirl")[0].name,
+                "Unknown Title",
+                "{title:?}"
+            );
+        }
     }
 }
