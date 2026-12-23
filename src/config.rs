@@ -187,7 +187,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(path)?.write_all(bytes)
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    // Flushed before the rename, or a power cut can leave a renamed but empty file.
+    f.sync_all()
 }
 
 #[cfg(test)]
