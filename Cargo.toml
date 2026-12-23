@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Terminal torrent finder and downloader (Rust port of torlink)"
+# The public repo. `torlnk update` and the update notice read it; the OWNER placeholder keeps both off.
+repository = "https://github.com/OWNER/torlink-rs"
 
 [[bin]]
 name = "torlnk"
