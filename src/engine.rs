@@ -376,15 +376,133 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn it(hash: &str, state: State) -> Item {
+        Item {
+            id: 0,
+            info_hash: hash.into(),
+            name: hash.into(),
+            state,
+            done_bytes: 0,
+            total_bytes: 0,
+            uploaded_bytes: 0,
+            down_speed: 0.0,
+            up_speed: 0.0,
+            peers: 0,
+            eta_secs: None,
+            error: None,
+        }
+    }
+
+    fn hist(hash: &str) -> HistoryItem {
+        HistoryItem {
+            info_hash: hash.into(),
+            name: hash.into(),
+            dir: "/d".into(),
+            size_bytes: 1,
+            finished_at: 1,
+        }
+    }
+
+    #[test]
+    fn state_mapping() {
+        use TorrentStatsState as S;
+        let init = |paused| S::Initializing { paused };
+        assert_eq!(
+            state_of(&S::Live, true, true),
+            State::Failed,
+            "an error wins"
+        );
+        assert_eq!(state_of(&S::Error, false, false), State::Failed);
+        assert_eq!(state_of(&S::Paused, false, true), State::Paused);
+        assert_eq!(state_of(&init(true), false, false), State::Paused);
+        assert_eq!(state_of(&init(false), false, false), State::Starting);
+        assert_eq!(state_of(&S::Live, false, true), State::Seeding);
+        assert_eq!(state_of(&S::Live, false, false), State::Downloading);
+    }
+
+    #[test]
+    fn only_torrents_finishing_in_front_of_us_enter_history() {
+        let mut inc = HashSet::new();
+        // A restored seed being rechecked, then seeding: not new, so a forget sticks.
+        assert!(!finished_now(&mut inc, &it("seed", State::Starting)));
+        assert!(!finished_now(&mut inc, &it("seed", State::Seeding)));
+
+        // Downloading, paused, resumed, then done: recorded exactly once.
+        assert!(!finished_now(&mut inc, &it("dl", State::Downloading)));
+        assert!(!finished_now(&mut inc, &it("dl", State::Paused)));
+        assert!(!finished_now(&mut inc, &it("dl", State::Failed)));
+        assert!(finished_now(&mut inc, &it("dl", State::Seeding)));
+        assert!(!finished_now(&mut inc, &it("dl", State::Seeding)));
+
+        // Added this run (add() marks it) and done before a tick saw it downloading.
+        inc.insert("fast".into());
+        assert!(finished_now(&mut inc, &it("fast", State::Seeding)));
+        assert!(inc.is_empty());
+    }
+
+    #[test]
+    fn history_is_newest_first_deduped_and_capped() {
+        let mut h = vec![];
+        for n in 0..HISTORY_CAP + 5 {
+            push_history(&mut h, hist(&n.to_string()));
+        }
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h[0].info_hash, (HISTORY_CAP + 4).to_string());
+        push_history(&mut h, hist("10"));
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h[0].info_hash, "10");
+        assert_eq!(h.iter().filter(|x| x.info_hash == "10").count(), 1);
+    }
+
+    /// Offline: a real session in a temp dir, no torrents, so nothing touches the network
+    /// beyond DHT bootstrap running in the background.
+    #[tokio::test]
+    async fn history_persists_and_corrupt_session_is_set_aside() {
+        let root = std::env::temp_dir().join(format!("torlink-engine-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("session")).unwrap();
+        std::fs::write(state.join("session/session.json"), "{torn").unwrap();
+        let file = state.join("history.json");
+        let saved = vec![hist("a"), hist("b"), hist("c")];
+        config::write_json_atomic(&file, &serde_json::to_value(&saved).unwrap()).unwrap();
+
+        let e = Engine::start_in(root.join("dl"), state.clone())
+            .await
+            .unwrap();
+        let aside: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(|d| d.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("session.bad-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "corrupt session kept aside: {aside:?}");
+        assert_eq!(
+            std::fs::read_to_string(state.join(&aside[0]).join("session.json")).unwrap(),
+            "{torn"
+        );
+        assert!(e.items().is_empty());
+        assert_eq!(e.history(), saved);
+
+        let on_disk = || -> Vec<HistoryItem> {
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        e.forget_history("b");
+        assert_eq!(on_disk(), vec![hist("a"), hist("c")]);
+        e.clear_history();
+        assert!(e.history().is_empty() && on_disk().is_empty());
+        e.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Real network: `cargo test -- --ignored live_download`. Downloads part of
     /// Sintel (Blender, CC-BY), pauses, resumes and removes it with its files.
     #[tokio::test]
     #[ignore]
     async fn live_download() {
         let root = std::env::temp_dir().join(format!("torlink-engine-{}", std::process::id()));
-        // SAFETY: only this test sets the variable, before any thread reads it.
-        unsafe { std::env::set_var("TORLINK_STATE_DIR", root.join("state")) };
-        let engine = Engine::start(root.join("dl")).await.unwrap();
+        let engine = Engine::start_in(root.join("dl"), root.join("state"))
+            .await
+            .unwrap();
         let magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=wss%3A%2F%2Ftracker.webtorrent.dev";
         let hash = engine.add(magnet, None, &[]).await.unwrap();
         assert_eq!(hash, "08ada5a7a6183aae1e09d831df6748d566095a10");
