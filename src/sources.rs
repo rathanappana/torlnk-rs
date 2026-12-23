@@ -184,12 +184,10 @@ fn base32_to_hex(b32: &str) -> Option<String> {
 
 /// Lowercase hex; a 32-char base32 hash is decoded to hex when it can be.
 pub fn normalize_info_hash(raw: &str) -> String {
-    if raw.len() == 32 {
-        if let Some(hex) = base32_to_hex(raw) {
-            return hex;
-        }
-    }
-    raw.to_lowercase()
+    (raw.len() == 32)
+        .then(|| base32_to_hex(raw))
+        .flatten()
+        .unwrap_or_else(|| raw.to_lowercase())
 }
 
 /// (info hash, display name) of a magnet link; the name falls back to the hash.
