@@ -1,7 +1,7 @@
-//! The torrent engine: a librqbit session plus the little torlink keeps itself.
+//! The torrent engine: a librqbit session plus the little torlnk keeps itself.
 //!
 //! librqbit persists the torrents, their folders, bitfields and paused state
-//! (docs/DECISIONS.md D2). torlink only adds history.json, the list of
+//! (docs/DECISIONS.md D2). torlnk only adds history.json, the list of
 //! finished downloads that outlives removing a seed.
 
 use crate::config;
@@ -80,8 +80,7 @@ fn now_ms() -> u64 {
 impl Engine {
     /// Start the session in `download_dir`, restoring every torrent from the last run.
     pub async fn start(download_dir: PathBuf) -> Result<Self, Error> {
-        // Our own subfolder, so the Node build's queue.json and seeds.json are never touched.
-        Self::start_in(download_dir, config::data_dir().join("rs")).await
+        Self::start_in(download_dir, config::data_dir()).await
     }
 
     async fn start_in(download_dir: PathBuf, state: PathBuf) -> Result<Self, Error> {
@@ -101,7 +100,7 @@ impl Engine {
                     Ok(s) => {
                         // Printed before the TUI takes the screen, so it is in the scrollback.
                         eprintln!(
-                            "torlink: could not restore torrents ({e:#}); old state kept in {}",
+                            "torlnk: could not restore torrents ({e:#}); old state kept in {}",
                             bad.display()
                         );
                         s
@@ -282,7 +281,7 @@ fn opts(state: &Path) -> SessionOptions {
         }),
         fastresume: true,
         // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
-        // the rest of our state so TORLINK_STATE_DIR and uninstalling cover it.
+        // the rest of our state so TORLNK_STATE_DIR and uninstalling cover it.
         dht: Some(DhtSessionConfig {
             persistence: Some(DhtPersistenceConfig {
                 config_filename: Some(state.join("dht.json")),
@@ -296,7 +295,7 @@ fn opts(state: &Path) -> SessionOptions {
             ..Default::default()
         }),
         disable_local_service_discovery: true,
-        // Announce as torlink, not rqbit: -TK0100- style peer id and a matching user agent.
+        // Announce as torlnk, not rqbit: -TK0100- style peer id and a matching user agent.
         peer_id: Some(generate_azereus_style(
             *b"TK",
             (
@@ -306,7 +305,7 @@ fn opts(state: &Path) -> SessionOptions {
                 0,
             ),
         )),
-        client_name_and_version: Some(format!("torlink/{}", env!("CARGO_PKG_VERSION"))),
+        client_name_and_version: Some(format!("torlnk/{}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     }
 }
@@ -460,7 +459,7 @@ mod tests {
     /// beyond DHT bootstrap running in the background.
     #[tokio::test]
     async fn history_persists_and_corrupt_session_is_set_aside() {
-        let root = std::env::temp_dir().join(format!("torlink-engine-off-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("torlnk-engine-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("state");
         std::fs::create_dir_all(state.join("session")).unwrap();
@@ -501,7 +500,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_download() {
-        let root = std::env::temp_dir().join(format!("torlink-engine-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("torlnk-engine-{}", std::process::id()));
         let engine = Engine::start_in(root.join("dl"), root.join("state"))
             .await
             .unwrap();

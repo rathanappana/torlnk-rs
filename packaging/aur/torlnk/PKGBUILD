@@ -1,10 +1,10 @@
 # Maintainer: Your Name <you at example dot com>
-pkgname=torlink-rs
+pkgname=torlnk
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Terminal torrent finder and downloader (Rust port of torlink)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/OWNER/torlink-rs'
+url='https://github.com/OWNER/torlnk'
 license=('MIT')
 depends=('glibc' 'libgcc')
 makedepends=('cargo')

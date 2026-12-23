@@ -1,8 +1,8 @@
-pkgbase = torlink-rs
+pkgbase = torlnk
 	pkgdesc = Terminal torrent finder and downloader (Rust port of torlink)
 	pkgver = 0.1.0
 	pkgrel = 1
-	url = https://github.com/OWNER/torlink-rs
+	url = https://github.com/OWNER/torlnk
 	arch = x86_64
 	arch = aarch64
 	license = MIT
@@ -12,7 +12,7 @@ pkgbase = torlink-rs
 	conflicts = torlink
 	options = !lto
 	options = !debug
-	source = torlink-rs-0.1.0.tar.gz::https://github.com/OWNER/torlink-rs/archive/v0.1.0.tar.gz
+	source = torlnk-0.1.0.tar.gz::https://github.com/OWNER/torlnk/archive/v0.1.0.tar.gz
 	sha256sums = SKIP
 
-pkgname = torlink-rs
+pkgname = torlnk

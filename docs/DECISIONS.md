@@ -99,3 +99,22 @@ limits.
   else's releases.
 - **Integrity:** for now, integrity rests on TLS to GitHub. Add a
   sha256 check if releases ever move off GitHub.
+
+## D7. One name: torlnk
+
+This decision supersedes the folder and sharing parts of D2.
+
+- **Before:** the project had four names. The repo was torlink-rs, the
+  crate was torlink, the command was torlnk, and the folders were
+  torlink, shared with Node. `cargo uninstall` needed a different name
+  from the one users type.
+- **Chosen:** `torlnk` for the repo, the crate, the command, the AUR
+  packages (`torlnk`, `torlnk-bin`), the environment variables
+  (`TORLNK_*`) and the folders.
+- **Given up:** sharing `config.json` with the Node build. The engines
+  were already separate, so sharing saved little: the download folder and
+  the extra trackers.
+- **Gained:** the two installs can sit side by side, uninstalling is
+  one name, and no extra `rs/` subfolder is needed.
+- **Unchanged:** references to the Node original keep its own name,
+  torlink.
