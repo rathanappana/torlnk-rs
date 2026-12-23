@@ -11,20 +11,10 @@ pick downloads straight to your computer and then keeps seeding.
 
 Pick one. All of them give you the same `torlnk` command.
 
-**Arch Linux (AUR)**
-
-```sh
-yay -S torlnk        # builds from source
-yay -S torlnk-bin    # or the prebuilt binary
-```
-
-Pacman owns these installs, so update them through your AUR helper, not
-`torlnk update`.
-
 **Prebuilt binary** (Linux, macOS or Windows, nothing else needed)
 
 1. Open the latest release on the
-   [Releases page](https://github.com/OWNER/torlnk/releases/latest).
+   [Releases page](https://github.com/rathanappana/torlnk-rs/releases/latest).
 2. Download the `torlnk-…` file for your system:
 
    | System | File |
@@ -47,7 +37,7 @@ Pacman owns these installs, so update them through your AUR helper, not
 **With Rust** (1.89 or newer)
 
 ```sh
-cargo install --git https://github.com/OWNER/torlnk --locked
+cargo install --git https://github.com/rathanappana/torlnk-rs --locked
 ```
 
 ## Update
@@ -71,8 +61,7 @@ about you or your torrents. To turn it off, do either of these:
 ### For maintainers
 
 - The public repo URL lives in one place: `repository` in `Cargo.toml`.
-  While it is the `OWNER` placeholder, the update check and
-  `torlnk update` are both off.
+  Forks change it there, so they never check someone else's releases.
 - To publish a release, bump `version` in `Cargo.toml`, commit, and push
   a matching tag (`git tag v0.2.0 && git push --tags`).
 - `.github/workflows/release.yml` then attaches `torlnk-<target>`
@@ -85,7 +74,6 @@ about you or your torrents. To turn it off, do either of these:
 
    ```sh
    cargo uninstall torlnk        # cargo install
-   yay -R torlnk                 # AUR (or torlnk-bin)
    rm ~/.local/bin/torlnk        # prebuilt binary
    ```
 
@@ -142,7 +130,7 @@ latest uploads.
   [librqbit](https://github.com/ikatson/rqbit) instead of webtorrent. It
   can be installed beside the Node torlink without touching its files.
   Both install a `torlnk` command, though, so only one can be on your
-  PATH (the AUR packages conflict for that reason).
+  PATH.
 - **Not ported yet:**
   - the headless daemons (`serve`, `watch`, `files`, `seed`, `attach`,
     `--daemon`)

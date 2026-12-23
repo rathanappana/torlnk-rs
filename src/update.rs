@@ -82,8 +82,12 @@ async fn latest(repo: &str) -> Result<Release, Error> {
         ))
         .header("Accept", "application/vnd.github+json")
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    // GitHub answers 404 both before the first release and for a private repo.
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("{repo} has no published release yet").into());
+    }
+    let res = res.error_for_status()?;
     parse_release(&res.text().await?, repo, &asset_name())
 }
 
