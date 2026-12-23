@@ -717,7 +717,15 @@ impl App {
                 Span::styled("❯ ", Style::new().fg(ACCENT)),
                 hint,
             ]))
-            .block(block("torlnk", self.focus == Focus::Search)),
+            .block(block(
+                // Always visible, so nobody believes they are proxied when they are not.
+                if config::proxy().is_some() {
+                    "torlnk · proxy on"
+                } else {
+                    "torlnk"
+                },
+                self.focus == Focus::Search,
+            )),
             top,
         );
 
