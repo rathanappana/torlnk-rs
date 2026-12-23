@@ -118,3 +118,17 @@ This decision supersedes the folder and sharing parts of D2.
   one name, and no extra `rs/` subfolder is needed.
 - **Unchanged:** references to the Node original keep its own name,
   torlink.
+
+## D8. No AUR package yet
+
+The AUR PKGBUILDs (`torlnk`, `torlnk-bin`) were written and tested in a
+clean Arch container, then taken out of the repo before the first
+publish.
+
+- Why: they are not being submitted for now, and a repo should not ship
+  packaging nobody maintains.
+- To bring them back: `git show <commit>:packaging/...`, using the
+  commit that merged PR #17. Then follow the routine those files
+  described: bump `pkgver`, `updpkgsums`, and regenerate `.SRCINFO`.
+- Still in place: `torlnk update` refuses binaries under `/usr/bin`,
+  which keeps a future distro package in charge of its own file.
