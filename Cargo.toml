@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Terminal torrent finder and downloader (Rust port of torlink)"
+# The public repo. `torlnk update` and the update notice read it; the OWNER placeholder keeps both off.
+repository = "https://github.com/OWNER/torlink-rs"
 
 [[bin]]
 name = "torlnk"
@@ -16,6 +18,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ratatui = "0.30"
+sha2 = "0.10"
 
 [profile.release]
 strip = true

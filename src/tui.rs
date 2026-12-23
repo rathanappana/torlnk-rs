@@ -165,6 +165,14 @@ pub async fn run(engine: Engine, cfg: Config, add: Option<String>) -> std::io::R
         app.section = 5;
         app.focus = Focus::Content;
     }
+    let tx = app.notices.0.clone();
+    tokio::spawn(async move {
+        if let Some(tag) = crate::update::check().await {
+            let _ = tx.send(Note::Text(format!(
+                "torlink {tag} is out: quit and run `torlnk update`"
+            )));
+        }
+    });
     let mut term = ratatui::init();
     let out = app.run(&mut term).await;
     ratatui::restore();

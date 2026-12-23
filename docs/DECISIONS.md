@@ -73,3 +73,29 @@ was decided, what was rejected, and why.
   tick.
 - Searches run as tasks that send rows back over an mpsc channel, so
   results stream in per source as in the Node version.
+
+## D6. Updates: a once-a-day release check and `torlnk update`, hand-rolled
+
+D3 dropped the Node build's update checker. The user then asked for
+updates that work on their own, so that decision is reversed, within
+limits.
+
+- **Check:** the latest GitHub release tag, at most once a day. It is
+  cached in `<data>/rs/update.json` and shown as a single notice line.
+  Failing offline is silent. `"updateCheck": false` or
+  `TORLINK_NO_UPDATE_CHECK` turns it off.
+- **Update:** `torlnk update` downloads the release's `torlnk-<target>`
+  binary, writes it next to the running one and renames it over. On
+  Windows the old binary is renamed out of the way first. When there is
+  no prebuilt binary, it prints the `cargo install --git` line.
+- **Never automatic:** the binary is never swapped without the user
+  asking. A silent self-replace is a supply-chain risk.
+- **Rejected:**
+  - `self_update`: pulls regex, semver, tempfile, tar, flate2 and
+    indicatif to do what about 80 lines do here.
+  - `axoupdater`: ties us to the cargo-dist installer.
+- **Single source:** `repository` in Cargo.toml. The `OWNER`
+  placeholder keeps everything off, so a fork never checks somebody
+  else's releases.
+- **Integrity:** for now, integrity rests on TLS to GitHub. Add a
+  sha256 check if releases ever move off GitHub.
