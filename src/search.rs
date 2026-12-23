@@ -48,7 +48,9 @@ fn parse_duration(s: &str) -> Option<u64> {
         "d" => 86_400_000,
         _ => return None,
     };
-    (!n.is_empty()).then(|| n.parse::<u64>().ok()?.checked_mul(mult))?
+    // Too many digits is a huge timeout, as in JS, not an invalid one; the
+    // caller clamps it.
+    (!n.is_empty()).then(|| n.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(mult))
 }
 
 /// (query, category, timeout ms); the error is what to call the bad argument.
@@ -243,6 +245,8 @@ mod tests {
         assert_eq!(parse_duration(" 90 "), Some(90_000));
         assert_eq!(parse_duration("1d"), Some(86_400_000));
         assert_eq!(parse_duration("1.5s"), None);
+        assert_eq!(parse_duration("99999999999999999999999"), Some(u64::MAX));
+        assert_eq!(parse_duration("99999999999999999d"), Some(u64::MAX));
     }
 
     #[test]
