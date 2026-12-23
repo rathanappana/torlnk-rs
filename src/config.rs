@@ -46,9 +46,11 @@ fn base_dirs() -> (PathBuf, PathBuf) {
         )
     } else if cfg!(windows) {
         let roaming = env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join("AppData/Roaming"));
         let local = env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join("AppData/Local"));
         (
