@@ -1,0 +1,270 @@
+//! `torlnk search <query…> [--category games|movies|tv|anime] [--timeout 45s]`:
+//! asks every source at once and prints one JSON document. Exits 1 only when
+//! every source failed, so an empty but healthy search still succeeds.
+
+use crate::sources::{self, Group, HttpError, Source, TorrentResult};
+use serde::Serialize;
+use std::io::Write;
+use std::time::Duration;
+
+const DEFAULT_TIMEOUT_MS: u64 = 45_000;
+// The Node build's setTimeout ceiling; kept so both print the same "timed out after" text.
+const MAX_TIMEOUT_MS: u64 = (1 << 31) - 1;
+
+#[derive(Serialize)]
+struct Outcome {
+    ok: bool,
+    count: usize,
+    error: Option<String>,
+    code: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Document<'a> {
+    query: &'a str,
+    category: &'a str,
+    count: usize,
+    #[serde(serialize_with = "as_map")]
+    sources: Vec<(&'static str, Outcome)>,
+    results: Vec<TorrentResult>,
+}
+
+// A map that keeps the source order; serde_json's own Map would sort the keys.
+fn as_map<S: serde::Serializer>(v: &[(&'static str, Outcome)], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(v.iter().map(|(k, o)| (k, o)))
+}
+
+/// "45", "45s", "2m", "1h", "1d" → milliseconds.
+fn parse_duration(s: &str) -> Option<u64> {
+    let s = s.trim().to_lowercase();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let mult = match unit {
+        "" | "s" => 1000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    (!n.is_empty()).then(|| n.parse::<u64>().ok()?.checked_mul(mult))?
+}
+
+/// (query, category, timeout ms); the error is what to call the bad argument.
+fn parse_args(args: &[String]) -> Result<(String, Option<&str>, u64), String> {
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.trim().is_empty())
+        .collect();
+    let (mut flags, mut rest) = (vec![], vec![]);
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with("--") && i + 1 < args.len() {
+            flags.push((&args[i][2..], args[i + 1]));
+            i += 2;
+        } else {
+            rest.push(args[i]);
+            i += 1;
+        }
+    }
+    if let Some((f, _)) = flags
+        .iter()
+        .find(|(f, _)| !["category", "timeout"].contains(f))
+    {
+        return Err(format!("search (unknown --{f})"));
+    }
+    if let Some(d) = rest.iter().find(|a| a.starts_with("--")) {
+        return Err(format!("search (invalid {d})"));
+    }
+    let query = rest.join(" ").trim().to_string();
+    if query.is_empty() {
+        return Err("search (missing query)".into());
+    }
+    let flag = |name| {
+        flags
+            .iter()
+            .rev()
+            .find(|(f, _)| *f == name)
+            .map(|(_, v)| *v)
+    };
+    let timeout = match flag("timeout") {
+        None => DEFAULT_TIMEOUT_MS,
+        Some(t) => match parse_duration(t) {
+            Some(ms) if ms > 0 => ms,
+            _ => return Err(format!("search (invalid timeout '{t}')")),
+        },
+    };
+    let category = flag("category");
+    if let Some(c) = category
+        && Group::from_category(c).is_none()
+    {
+        return Err(format!("search (invalid category '{c}')"));
+    }
+    Ok((query, category, timeout))
+}
+
+fn failed(e: &HttpError) -> Outcome {
+    Outcome {
+        ok: false,
+        count: 0,
+        error: Some(e.message.clone()),
+        code: Some(if e.status > 0 {
+            format!("HTTP {}", e.status)
+        } else {
+            "no response".into()
+        }),
+    }
+}
+
+/// Runs the command and returns the exit code.
+pub async fn run(args: &[String]) -> i32 {
+    let (query, category, timeout_ms) = match parse_args(args) {
+        Ok(parsed) => parsed,
+        Err(arg) => {
+            eprintln!("error: unknown argument '{arg}'");
+            return 1;
+        }
+    };
+    let timeout_ms = timeout_ms.min(MAX_TIMEOUT_MS);
+    let picked = Source::select(category.and_then(Group::from_category));
+
+    let mut answers: Vec<Option<Result<Vec<TorrentResult>, HttpError>>> =
+        picked.iter().map(|_| None).collect();
+    let mut rx = sources::search(&query, &picked);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    while let Ok(Some((source, found))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        let i = picked
+            .iter()
+            .position(|s| *s == source)
+            .expect("answers come from picked sources");
+        answers[i] = Some(found);
+    }
+    drop(rx);
+
+    let mut outcomes = vec![];
+    let mut rows = vec![];
+    for (source, answer) in picked.iter().zip(answers) {
+        let outcome = match answer {
+            Some(Ok(found)) => {
+                let outcome = Outcome {
+                    ok: true,
+                    count: found.len(),
+                    error: None,
+                    code: None,
+                };
+                rows.extend(found);
+                outcome
+            }
+            Some(Err(e)) => failed(&e),
+            None => Outcome {
+                ok: false,
+                count: 0,
+                error: Some(format!("timed out after {}s", timeout_ms as f64 / 1000.0)),
+                code: Some("timeout".into()),
+            },
+        };
+        outcomes.push((source.info().id, outcome));
+    }
+    let code = if outcomes.iter().any(|(_, o)| o.ok) {
+        0
+    } else {
+        1
+    };
+    let mut results = sources::dedupe(rows);
+    sources::default_order(&mut results);
+
+    let doc = Document {
+        query: &query,
+        category: category.unwrap_or("all"),
+        count: results.len(),
+        sources: outcomes,
+        results,
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "{}",
+        serde_json::to_string(&doc).expect("the document serializes")
+    );
+    let _ = out.flush();
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn cli_args() {
+        assert_eq!(
+            parse_args(&args("dune part two --category movies --timeout 2m")),
+            Ok(("dune part two".into(), Some("movies"), 120_000))
+        );
+        assert_eq!(parse_args(&args("dune")), Ok(("dune".into(), None, 45_000)));
+        assert_eq!(
+            parse_args(&args("--category tv")),
+            Err("search (missing query)".into())
+        );
+        assert_eq!(
+            parse_args(&args("x --sort seeders")),
+            Err("search (unknown --sort)".into())
+        );
+        assert_eq!(
+            parse_args(&args("x --timeout")),
+            Err("search (invalid --timeout)".into())
+        );
+        assert_eq!(
+            parse_args(&args("x --timeout 0")),
+            Err("search (invalid timeout '0')".into())
+        );
+        assert_eq!(
+            parse_args(&args("x --category books")),
+            Err("search (invalid category 'books')".into())
+        );
+        assert_eq!(parse_duration(" 90 "), Some(90_000));
+        assert_eq!(parse_duration("1d"), Some(86_400_000));
+        assert_eq!(parse_duration("1.5s"), None);
+    }
+
+    #[test]
+    fn document_shape() {
+        let row = TorrentResult {
+            added: Some(1.7e9),
+            ..TorrentResult::new("yts", "a".repeat(40), "x".into())
+        };
+        let doc = Document {
+            query: "q",
+            category: "all",
+            count: 1,
+            sources: vec![
+                (
+                    "yts",
+                    Outcome {
+                        ok: true,
+                        count: 1,
+                        error: None,
+                        code: None,
+                    },
+                ),
+                (
+                    "eztv",
+                    failed(&HttpError {
+                        status: 503,
+                        message: "down".into(),
+                    }),
+                ),
+            ],
+            results: vec![row],
+        };
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.starts_with(
+            r#"{"query":"q","category":"all","count":1,"sources":{"yts":{"ok":true,"count":1,"error":null,"code":null},"eztv":{"ok":false,"count":0,"error":"down","code":"HTTP 503"}},"results":[{"infoHash":"aaaa"#
+        ));
+        assert!(json.contains(r#""leechers":0,"source":"yts","magnet":"magnet:?"#));
+        assert!(json.ends_with(r#","added":1700000000}]}"#));
+    }
+}
