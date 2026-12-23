@@ -53,11 +53,7 @@ fn parse_duration(s: &str) -> Option<u64> {
 
 /// (query, category, timeout ms); the error is what to call the bad argument.
 fn parse_args(args: &[String]) -> Result<(String, Option<&str>, u64), String> {
-    let args: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .filter(|a| !a.trim().is_empty())
-        .collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (mut flags, mut rest) = (vec![], vec![]);
     let mut i = 0;
     while i < args.len() {
@@ -228,6 +224,22 @@ mod tests {
             parse_args(&args("x --category books")),
             Err("search (invalid category 'books')".into())
         );
+        // A blank argument is still an argument, as in Node: it is a flag's
+        // value, or a word of the query.
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (cat, time, word, none) = (
+            owned(&["x", "--category", ""]),
+            owned(&["x", "--timeout", " "]),
+            owned(&["a", "", "b"]),
+            owned(&["", " "]),
+        );
+        assert_eq!(parse_args(&cat), Err("search (invalid category '')".into()));
+        assert_eq!(
+            parse_args(&time),
+            Err("search (invalid timeout ' ')".into())
+        );
+        assert_eq!(parse_args(&word), Ok(("a  b".into(), None, 45_000)));
+        assert_eq!(parse_args(&none), Err("search (missing query)".into()));
         assert_eq!(parse_duration(" 90 "), Some(90_000));
         assert_eq!(parse_duration("1d"), Some(86_400_000));
         assert_eq!(parse_duration("1.5s"), None);
