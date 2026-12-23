@@ -1,7 +1,12 @@
 //! One fetch and one pure parser per site. The parsers are what the tests pin.
 
-use super::{HttpError, TorrentResult, euri, fetch_json, query};
+use super::{
+    HttpError, TorrentResult, euri, fetch_json, fetch_text, parse_date, parse_magnet, parse_size,
+    query,
+};
 use serde_json::Value;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 type Found = Result<Vec<TorrentResult>, HttpError>;
 
@@ -9,11 +14,21 @@ type Found = Result<Vec<TorrentResult>, HttpError>;
 fn num(v: Option<&Value>) -> f64 {
     let n = match v {
         Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) if s.trim().is_empty() => Some(0.0),
-        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(Value::String(s)) => return num_str(s),
         _ => None,
     };
-    n.filter(|n| n.is_finite()).unwrap_or(0.0)
+    n.unwrap_or(0.0)
+}
+
+fn num_str(s: &str) -> f64 {
+    let s = s.trim();
+    if s.is_empty() {
+        return 0.0;
+    }
+    s.parse()
+        .ok()
+        .filter(|n: &f64| n.is_finite())
+        .unwrap_or(0.0)
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -131,6 +146,262 @@ fn tpb_parse(v: &Value, source: &'static str, cats: Option<&[u32]>) -> Vec<Torre
         .collect()
 }
 
+// ---------------------------------------------------------------- EZTV
+
+const EZTV: &str = "https://eztvx.to/api/get-torrents";
+const EZTV_INDEX_TTL: Duration = Duration::from_secs(5 * 60);
+// The API has no text search, so a query is matched against the latest
+// pages, then against the full catalogue of the first shows that matched.
+static EZTV_RECENT: Mutex<Option<(Instant, Vec<Value>)>> = Mutex::new(None);
+
+/// One page of the API; `params` follows `limit=100&`.
+async fn eztv_page(params: String, retries: u32) -> Result<Vec<Value>, HttpError> {
+    let url = format!("{EZTV}?limit=100&{params}");
+    let v = fetch_json(&url, retries, "EZTV", false).await?;
+    Ok(list(v.get("torrents")).cloned().collect())
+}
+
+/// Runs every future at once and hands back the outputs in order.
+async fn all<F>(futs: impl Iterator<Item = F>) -> Vec<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let tasks: Vec<_> = futs.map(tokio::spawn).collect();
+    let mut out = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        out.push(t.await.expect("a search task panicked"));
+    }
+    out
+}
+
+/// The 10 latest pages, kept 5 minutes. Page 1 must answer; the rest may not.
+async fn eztv_recent() -> Result<Vec<Value>, HttpError> {
+    if let Some((at, rows)) = EZTV_RECENT.lock().unwrap().as_ref()
+        && at.elapsed() < EZTV_INDEX_TTL
+    {
+        return Ok(rows.clone());
+    }
+    let pages = all((1..=10).map(|p| eztv_page(format!("page={p}"), if p == 1 { 1 } else { 0 })));
+    let mut rows = vec![];
+    for (i, page) in pages.await.into_iter().enumerate() {
+        match page {
+            Ok(page) => rows.extend(page),
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => {}
+        }
+    }
+    *EZTV_RECENT.lock().unwrap() = Some((Instant::now(), rows.clone()));
+    Ok(rows)
+}
+
+fn eztv_matches(t: &Value, tokens: &[String]) -> bool {
+    let hay = format!("{} {}", text(t, "title"), text(t, "filename")).to_lowercase();
+    tokens.iter().all(|tok| hay.contains(tok.as_str()))
+}
+
+pub async fn eztv(q: &str) -> Found {
+    if q.is_empty() {
+        return Ok(eztv_rows(&eztv_page("page=1".into(), 1).await?));
+    }
+    let tokens: Vec<String> = q
+        .to_lowercase()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let mut rows: Vec<Value> = eztv_recent()
+        .await?
+        .into_iter()
+        .filter(|t| eztv_matches(t, &tokens))
+        .collect();
+    let mut shows: Vec<String> = vec![];
+    for t in &rows {
+        let id = text(t, "imdb_id").trim();
+        if !id.is_empty() && id != "0" && !shows.iter().any(|s| s == id) {
+            shows.push(id.to_string());
+            if shows.len() == 2 {
+                break;
+            }
+        }
+    }
+    let catalogues = all(shows
+        .iter()
+        .map(|id| eztv_page(query(&[("page", "1"), ("imdb_id", id)]), 0)))
+    .await;
+    for show in catalogues {
+        rows.extend(
+            show.unwrap_or_default()
+                .into_iter()
+                .filter(|t| eztv_matches(t, &tokens)),
+        );
+    }
+    let mut out = eztv_rows(&rows);
+    out.sort_by(|a, b| b.seeders.cmp(&a.seeders));
+    out.truncate(100);
+    Ok(out)
+}
+
+fn eztv_rows(rows: &[Value]) -> Vec<TorrentResult> {
+    let mut out: Vec<TorrentResult> = vec![];
+    for t in rows {
+        let hash = text(t, "hash").to_lowercase();
+        // ponytail: linear duplicate scan, fine for the few hundred rows EZTV gives.
+        if hash.is_empty() || out.iter().any(|r| r.info_hash == hash) {
+            continue;
+        }
+        let name = [text(t, "title"), text(t, "filename")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map_or_else(|| hash.clone(), String::from);
+        let mut r = TorrentResult {
+            size_bytes: num(t.get("size_bytes")) as u64,
+            seeders: num(t.get("seeds")) as u64,
+            leechers: num(t.get("peers")) as u64,
+            added: t.get("date_released_unix").and_then(Value::as_f64),
+            ..TorrentResult::new("eztv", hash, name)
+        };
+        // EZTV's own magnet carries its own trackers; keep it as given.
+        if let Some(m) = t
+            .get("magnet_url")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            r.magnet = m.to_string();
+        }
+        out.push(r);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- Nyaa
+
+pub async fn nyaa(q: &str) -> Found {
+    let url = format!(
+        "https://nyaa.si/?{}",
+        query(&[("page", "rss"), ("q", q), ("c", "0_0"), ("f", "0")])
+    );
+    Ok(nyaa_parse(&fetch_text(&url, 5, "Nyaa", false).await?))
+}
+
+/// The trimmed text of the first `<name>…</name>`, CDATA unwrapped.
+fn tag<'a>(item: &'a str, name: &str) -> &'a str {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    let Some(rest) = item.find(&open).map(|i| &item[i + open.len()..]) else {
+        return "";
+    };
+    let Some(inner) = rest.find(&close).map(|j| &rest[..j]) else {
+        return "";
+    };
+    let inner = inner.strip_prefix("<![CDATA[").unwrap_or(inner);
+    inner.strip_suffix("]]>").unwrap_or(inner).trim()
+}
+
+/// The few entities WordPress and Nyaa put in titles.
+fn unescape_entities(s: &str) -> String {
+    let mut s = s.to_string();
+    for (from, to) in [
+        ("&#038;", "&"),
+        ("&#38;", "&"),
+        ("&amp;", "&"),
+        ("&#8211;", "-"),
+        ("&#8212;", "-"),
+        ("&#8217;", "'"),
+        ("&#039;", "'"),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&#8220;", "\""),
+        ("&#8221;", "\""),
+        ("&quot;", "\""),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+    ] {
+        s = s.replace(from, to);
+    }
+    s
+}
+
+fn nyaa_parse(xml: &str) -> Vec<TorrentResult> {
+    xml.split("<item>")
+        .skip(1)
+        .filter_map(|item| {
+            let hash = tag(item, "nyaa:infoHash").to_lowercase();
+            let name = unescape_entities(tag(item, "title"));
+            if hash.is_empty() || name.is_empty() {
+                return None;
+            }
+            Some(TorrentResult {
+                size_bytes: parse_size(tag(item, "nyaa:size")),
+                seeders: num_str(tag(item, "nyaa:seeders")) as u64,
+                leechers: num_str(tag(item, "nyaa:leechers")) as u64,
+                added: parse_date(tag(item, "pubDate")),
+                ..TorrentResult::new("nyaa", hash, name)
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- SubsPlease
+
+pub async fn subsplease(q: &str) -> Found {
+    let params = if q.is_empty() {
+        query(&[("tz", "UTC"), ("f", "latest")])
+    } else {
+        query(&[("tz", "UTC"), ("f", "search"), ("s", q)])
+    };
+    let url = format!("https://subsplease.org/api/?{params}");
+    Ok(subsplease_parse(
+        &fetch_json(&url, 5, "SubsPlease", false).await?,
+    ))
+}
+
+/// The number after `xl=` in a magnet, the exact length; 0 if absent.
+fn magnet_length(m: &str) -> u64 {
+    ["?xl=", "&xl="]
+        .iter()
+        .find_map(|k| m.find(k).map(|i| &m[i + 4..]))
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+fn subsplease_parse(v: &Value) -> Vec<TorrentResult> {
+    // An empty search answers [] instead of {}.
+    let Some(map) = v.as_object() else {
+        return vec![];
+    };
+    map.values()
+        .filter_map(|e| {
+            let dls: Vec<&Value> = list(e.get("downloads"))
+                .filter(|d| !text(d, "magnet").is_empty())
+                .collect();
+            let dl = ["1080", "720", "480"]
+                .iter()
+                .find_map(|res| dls.iter().find(|d| text(d, "res") == *res))
+                .or(dls.first())?;
+            let magnet = text(dl, "magnet").trim();
+            let (hash, _) = parse_magnet(magnet)?;
+            let show = e.get("show").and_then(Value::as_str).unwrap_or("Unknown");
+            let ep = Some(text(e, "episode"))
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" - {s}"))
+                .unwrap_or_default();
+            let res = dl.get("res").and_then(Value::as_str).unwrap_or("?");
+            Some(TorrentResult {
+                info_hash: hash,
+                name: format!("{show}{ep} [{res}p]"),
+                size_bytes: magnet_length(magnet),
+                magnet: magnet.to_string(),
+                added: parse_date(text(e, "release_date")),
+                ..TorrentResult::new("subsplease", String::new(), String::new())
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +450,65 @@ mod tests {
         assert_eq!((r.num_files, r.added), (Some(2), Some(1700000000.0)));
         assert_eq!(r.source, "tpb-movies");
         assert!(tpb_parse(&json!({"not": "a list"}), "tpb-tv", None).is_empty());
+    }
+
+    #[test]
+    fn eztv_rows_and_matching() {
+        let row = parse(
+            r#"{"title":"Judy Justice S04E79 1080p WEB h264","hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","magnet_url":"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Judy%20Justice%20S04E79%201080p%20WEB%20h264","imdb_id":"111","seeds":10,"peers":1,"size_bytes":"1000","date_released_unix":1700000000}"#,
+        );
+        let page = parse(&format!(
+            r#"{{"torrents":[{row},{row},{{"title":"no hash"}}]}}"#
+        ));
+        let rows: Vec<Value> = list(page.get("torrents")).cloned().collect();
+        let out = eztv_rows(&rows);
+        assert_eq!(out.len(), 1);
+        let r = &out[0];
+        assert_eq!(r.name, "Judy Justice S04E79 1080p WEB h264");
+        assert_eq!(r.magnet, text(&row, "magnet_url"));
+        assert_eq!(
+            (r.size_bytes, r.seeders, r.leechers, r.added),
+            (1000, 10, 1, Some(1700000000.0))
+        );
+        let tokens = |q: &str| q.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(eztv_matches(&row, &tokens("judy s04e79")));
+        assert!(!eztv_matches(&row, &tokens("judy 720p")));
+    }
+
+    #[test]
+    fn nyaa_rows() {
+        let xml = "<rss><channel><item><title>[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv</title><link>https://nyaa.si/download/1.torrent</link><pubDate>Fri, 29 Sep 2023 16:03:17 -0000</pubDate><nyaa:seeders>1234</nyaa:seeders><nyaa:leechers>12</nyaa:leechers><nyaa:downloads>50000</nyaa:downloads><nyaa:infoHash>0123456789abcdef0123456789abcdef01234567</nyaa:infoHash><nyaa:size>1.4 GiB</nyaa:size></item><item><title>no hash</title></item></channel></rss>";
+        let rows = nyaa_parse(xml);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(
+            r.name,
+            "[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv"
+        );
+        assert_eq!(
+            (r.size_bytes, r.seeders, r.leechers),
+            (1503238554, 1234, 12)
+        );
+        assert_eq!(r.added, Some(1696003397.0));
+        assert_eq!(
+            tag("<title><![CDATA[ a &amp; b ]]></title>", "title"),
+            "a &amp; b"
+        );
+    }
+
+    #[test]
+    fn subsplease_rows() {
+        let v = parse(
+            r#"{"Sousou no Frieren - 28":{"show":"Sousou no Frieren","episode":"28","release_date":"Fri, 22 Mar 2024 16:00:00 +0000","downloads":[{"res":"720","magnet":"magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&dn=x&xl=700000000"},{"res":"1080","magnet":"magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=y&xl=1400000000"}]}}"#,
+        );
+        let rows = subsplease_parse(&v);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.name, "Sousou no Frieren - 28 [1080p]");
+        assert_eq!(r.info_hash, "a".repeat(40));
+        assert_eq!(r.size_bytes, 1400000000);
+        assert!(r.magnet.contains("AAAA&dn=y"));
+        assert_eq!(r.added, parse_date("2024-03-22T16:00:00Z"));
+        assert!(subsplease_parse(&json!([])).is_empty());
     }
 }
