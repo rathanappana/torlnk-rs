@@ -1,6 +1,6 @@
 //! Where torlnk keeps its state, and config.json.
 //!
-//! Platform folders laid out as env-paths lays them (XDG, Library, AppData), named torlnk.
+//! Platform folders laid out as env-paths lays them (XDG on Linux, Library on macOS), named torlnk.
 //! The port keeps its own folders, so it can sit beside the Node torlink.
 
 use serde_json::{Map, Value};
@@ -19,22 +19,15 @@ fn var(name: &str) -> Option<OsString> {
     env::var_os(name).filter(|v| !v.is_empty())
 }
 
-fn home_in(get: Env, os: &str) -> PathBuf {
-    let order = if os == "windows" {
-        ["USERPROFILE", "HOME"]
-    } else {
-        ["HOME", "USERPROFILE"]
-    };
-    order
-        .iter()
-        .find_map(|v| get(v))
+fn home_in(get: Env) -> PathBuf {
+    get("HOME")
         .map(PathBuf::from)
         // ponytail: no home at all only happens in stripped containers; temp keeps paths absolute.
         .unwrap_or_else(env::temp_dir)
 }
 
 fn home() -> PathBuf {
-    home_in(&var, env::consts::OS)
+    home_in(&var)
 }
 
 /// (config dir, data dir), as env-paths("torlnk", { suffix: "" }) gives them.
@@ -43,7 +36,7 @@ fn base_dirs_in(get: Env, os: &str) -> (PathBuf, PathBuf) {
         let dir = PathBuf::from(dir);
         return (dir.join("config"), dir.join("data"));
     }
-    let home = home_in(get, os);
+    let home = home_in(get);
     let or_home =
         |v: &str, fallback: &str| get(v).map_or_else(|| home.join(fallback), PathBuf::from);
     match os {
@@ -54,14 +47,6 @@ fn base_dirs_in(get: Env, os: &str) -> (PathBuf, PathBuf) {
                 lib.join("Application Support").join(APP),
             )
         }
-        "windows" => (
-            or_home("APPDATA", "AppData/Roaming")
-                .join(APP)
-                .join("Config"),
-            or_home("LOCALAPPDATA", "AppData/Local")
-                .join(APP)
-                .join("Data"),
-        ),
         _ => (
             or_home("XDG_CONFIG_HOME", ".config").join(APP),
             or_home("XDG_DATA_HOME", ".local/share").join(APP),
@@ -265,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_and_windows_paths() {
+    fn macos_paths() {
         let e = env_of(&[("HOME", "/h")]);
         assert_eq!(
             base_dirs_in(&e, "macos"),
@@ -274,30 +259,13 @@ mod tests {
                 "/h/Library/Application Support/torlnk".into()
             )
         );
-        let e = env_of(&[
-            ("USERPROFILE", "/u"),
-            ("HOME", "/h"),
-            ("APPDATA", "/r"),
-            ("LOCALAPPDATA", ""),
-        ]);
-        assert_eq!(
-            base_dirs_in(&e, "windows"),
-            (
-                "/r/torlnk/Config".into(),
-                "/u/AppData/Local/torlnk/Data".into()
-            ),
-            "USERPROFILE first on Windows; empty LOCALAPPDATA falls back"
-        );
     }
 
     #[test]
-    fn home_order_and_fallback() {
-        let e = env_of(&[("USERPROFILE", "/u"), ("HOME", "/h")]);
-        assert_eq!(home_in(&e, "linux"), PathBuf::from("/h"));
-        assert_eq!(home_in(&e, "windows"), PathBuf::from("/u"));
-        let e = env_of(&[("HOME", ""), ("USERPROFILE", "/u")]);
-        assert_eq!(home_in(&e, "linux"), PathBuf::from("/u"));
-        assert_eq!(home_in(&env_of(&[]), "linux"), env::temp_dir());
+    fn home_and_fallback() {
+        assert_eq!(home_in(&env_of(&[("HOME", "/h")])), PathBuf::from("/h"));
+        assert_eq!(home_in(&env_of(&[("HOME", "")])), env::temp_dir());
+        assert_eq!(home_in(&env_of(&[])), env::temp_dir());
     }
 
     #[test]

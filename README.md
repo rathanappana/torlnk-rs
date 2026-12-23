@@ -11,7 +11,7 @@ pick downloads straight to your computer and then keeps seeding.
 
 Pick one. All of them give you the same `torlnk` command.
 
-**Prebuilt binary** (Linux, macOS or Windows, nothing else needed)
+**Prebuilt binary** (Linux or macOS, nothing else needed)
 
 1. Open the latest release on the
    [Releases page](https://github.com/rathanappana/torlnk-rs/releases/latest).
@@ -23,9 +23,8 @@ Pick one. All of them give you the same `torlnk` command.
    | Linux, ARM | `torlnk-aarch64-unknown-linux-gnu` |
    | macOS, Apple silicon | `torlnk-aarch64-apple-darwin` |
    | macOS, Intel | `torlnk-x86_64-apple-darwin` |
-   | Windows | `torlnk-x86_64-pc-windows-msvc.exe` |
 
-3. On Linux or macOS, make it runnable and put it on your PATH:
+3. Make it runnable and put it on your PATH:
 
    ```sh
    chmod +x torlnk-*
@@ -65,7 +64,7 @@ about you or your torrents. To turn it off, do either of these:
 - To publish a release, bump `version` in `Cargo.toml`, commit, and push
   a matching tag (`git tag v0.2.0 && git push --tags`).
 - `.github/workflows/release.yml` then attaches `torlnk-<target>`
-  binaries for Linux (x86_64, arm64), macOS (arm64, x86_64) and Windows.
+  binaries for Linux (x86_64, arm64) and macOS (arm64, x86_64).
 
 ## Uninstall
 
@@ -80,11 +79,11 @@ about you or your torrents. To turn it off, do either of these:
 3. Optionally, remove what it left behind. Everything is under the name
    torlnk:
 
-   | What | Linux | macOS | Windows |
-   | --- | --- | --- | --- |
-   | State: torrents, history, DHT table, update stamp | `~/.local/share/torlnk` | `~/Library/Application Support/torlnk` | `%LOCALAPPDATA%\torlnk\Data` |
-   | Settings (`config.json`) | `~/.config/torlnk` | `~/Library/Preferences/torlnk` | `%APPDATA%\torlnk\Config` |
-   | Your downloads | `~/Downloads/torlnk`, or the folder you chose with `o` | same | same |
+   | What | Linux | macOS |
+   | --- | --- | --- |
+   | State: torrents, history, DHT table, update stamp | `~/.local/share/torlnk` | `~/Library/Application Support/torlnk` |
+   | Settings (`config.json`) | `~/.config/torlnk` | `~/Library/Preferences/torlnk` |
+   | Your downloads | `~/Downloads/torlnk`, or the folder you chose with `o` | same |
 
    On Linux:
 
@@ -139,6 +138,7 @@ latest uploads.
   - `playlist.m3u`
   - `.torrent` export
   - sort and filter cycling
+- **Not supported:** Windows. torlnk runs on Linux and macOS.
 - **Left out on purpose:** Node-only workarounds (webrtc stubs, boot
   guard, update checker) and the seasonal snow.
 
