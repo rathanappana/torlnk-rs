@@ -3,6 +3,7 @@ mod engine;
 mod search;
 mod sources;
 mod tui;
+mod update;
 
 const HELP: &str = "torlnk: find and download torrents from your terminal
 
@@ -11,6 +12,7 @@ usage:
   torlnk <magnet|infohash|file>  open the TUI and add it
   torlnk search <query> [--category games|movies|tv|anime] [--timeout 45s]
                                  print one JSON document of merged results
+  torlnk update                  replace this binary with the latest release
 
 state: config.json and engine state follow the Node torlink's folders;
 TORLINK_STATE_DIR moves them all under one folder.";
@@ -23,6 +25,12 @@ async fn main() {
         // lookup that would keep the runtime from shutting down.
         Some("search") => std::process::exit(search::run(&args[1..]).await),
         Some("-h" | "--help" | "help") => println!("{HELP}"),
+        Some("update") => {
+            if let Err(e) = update::run().await {
+                eprintln!("torlnk: update failed: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("-v" | "--version") => println!("torlnk {}", env!("CARGO_PKG_VERSION")),
         Some(a) if a.starts_with('-') || args.len() > 1 => {
             eprintln!("torlnk: unknown argument '{a}'\n\n{HELP}");
