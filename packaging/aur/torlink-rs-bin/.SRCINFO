@@ -1,0 +1,22 @@
+pkgbase = torlink-rs-bin
+	pkgdesc = Terminal torrent finder and downloader (Rust port of torlink, prebuilt binary)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/OWNER/torlink-rs
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = glibc
+	depends = libgcc
+	provides = torlink-rs=0.1.0
+	conflicts = torlink
+	conflicts = torlink-rs
+	options = !debug
+	source = LICENSE-0.1.0::https://raw.githubusercontent.com/OWNER/torlink-rs/v0.1.0/LICENSE
+	sha256sums = 3ba502079f27bf979b7d105f7d833e4cbc5e33500742fff8681f8c4b732c619a
+	source_x86_64 = torlnk-0.1.0-x86_64::https://github.com/OWNER/torlink-rs/releases/download/v0.1.0/torlnk-x86_64-unknown-linux-gnu
+	sha256sums_x86_64 = SKIP
+	source_aarch64 = torlnk-0.1.0-aarch64::https://github.com/OWNER/torlink-rs/releases/download/v0.1.0/torlnk-aarch64-unknown-linux-gnu
+	sha256sums_aarch64 = SKIP
+
+pkgname = torlink-rs-bin
