@@ -158,3 +158,55 @@ Set `TORLNK_STATE_DIR` to keep all state under one throwaway folder.
 Your files stay on your disk. Nothing goes through a central server:
 torlnk talks only to the sources you search and to the torrent network.
 Finished downloads keep seeding until you stop them in the Seeding tab.
+
+**What others can see without a proxy**
+
+- The sites you search see your IP address and your search words.
+- Peers and trackers see your IP address for each torrent you download
+  or seed. That is how BitTorrent works, in every client.
+- GitHub sees one request a day for the update check. Turn it off with
+  `"updateCheck": false` in `config.json`.
+
+torlnk sends no telemetry, and it has no account or analytics.
+
+**SOCKS5 proxy**
+
+Set a proxy to hide your IP address from sites, trackers and peers. Use
+either the config file or the environment variable; the variable wins.
+
+```json
+{ "proxy": "socks5://127.0.0.1:1080" }
+```
+
+```sh
+TORLNK_PROXY=socks5://user:password@host:1080 torlnk
+```
+
+The search box title shows `torlnk · proxy on` while a proxy is in use.
+With a proxy set:
+
+- Everything goes through it: searches, `.torrent` downloads, HTTP
+  trackers, peer connections, the update check and `torlnk update`.
+- Host names are resolved by the proxy, never by your local DNS.
+- Everything that cannot go through a SOCKS5 proxy is off, because it
+  would show your real address: DHT, UDP trackers and incoming
+  connections.
+- A proxy setting that is wrong stops torlnk with an error. It never
+  falls back to a direct connection. If the proxy is down, nothing
+  connects.
+
+What it costs:
+
+- Fewer peers, so some torrents are slower or do not start. Peers are
+  found only through HTTP trackers.
+- Seeding reaches only the peers torlnk connects to itself.
+
+Limits to know:
+
+- The proxy's operator sees what you do. Use one you trust.
+- SOCKS5 does not encrypt. Traffic between you and the proxy is only
+  as private as that network.
+- Do not use Tor for torrents. It is slow, it harms the Tor network,
+  and the Tor Project asks people not to.
+- The proxy password sits in `config.json`, which torlnk keeps readable
+  only by you (mode 0600).
