@@ -14,7 +14,28 @@
 - `torlnk update` reads the newest release, downloads the matching
   binary, and checks it against its checksum.
 
-## Cutting a release
+## First publish (once)
+
+The placeholder `OWNER` stands for your GitHub username in five files.
+Replace it everywhere with one command, then check that nothing is left:
+
+```sh
+git grep -l OWNER -- Cargo.toml README.md packaging | xargs sed -i 's/OWNER/your-github-name/g'
+git grep -n OWNER -- Cargo.toml README.md packaging   # prints nothing when done
+```
+
+Then:
+
+1. Set the `# Maintainer:` line in both PKGBUILDs.
+2. Commit, create the empty `torlink-rs` repo on GitHub, and push:
+
+   ```sh
+   git remote add origin git@github.com:your-github-name/torlink-rs.git
+   git push -u origin main
+   ```
+
+3. Wait until CI is green, then cut `v0.1.0` as below.
+
 
 Run these from a clean `main` where CI is green.
 
