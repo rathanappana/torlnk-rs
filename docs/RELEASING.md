@@ -27,10 +27,10 @@ git grep -n OWNER -- Cargo.toml README.md packaging   # prints nothing when done
 Then:
 
 1. Set the `# Maintainer:` line in both PKGBUILDs.
-2. Commit, create the empty `torlink-rs` repo on GitHub, and push:
+2. Commit, create the empty `torlnk` repo on GitHub, and push:
 
    ```sh
-   git remote add origin git@github.com:your-github-name/torlink-rs.git
+   git remote add origin git@github.com:your-github-name/torlnk.git
    git push -u origin main
    ```
 
@@ -55,7 +55,7 @@ Run these from a clean `main` where CI is green.
 5. **Tag and push.** The tag must equal `v` + the Cargo.toml version, or
    the workflow stops:
    ```sh
-   git tag -a v0.2.0 -m "torlink-rs 0.2.0"
+   git tag -a v0.2.0 -m "torlnk 0.2.0"
    git push origin main v0.2.0
    ```
 6. **Watch the run** in the Actions tab. The release appears only after

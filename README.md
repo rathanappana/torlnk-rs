@@ -1,4 +1,4 @@
-# torlink-rs
+# torlnk
 
 A Rust port of [torlink](https://github.com/baairon/torlink), the terminal
 torrent finder and downloader. It ships as one 13 MB binary with no Node
@@ -14,8 +14,8 @@ Pick one. All of them give you the same `torlnk` command.
 **Arch Linux (AUR)**
 
 ```sh
-yay -S torlink-rs        # builds from source
-yay -S torlink-rs-bin    # or the prebuilt binary
+yay -S torlnk        # builds from source
+yay -S torlnk-bin    # or the prebuilt binary
 ```
 
 Pacman owns these installs, so update them through your AUR helper, not
@@ -24,7 +24,7 @@ Pacman owns these installs, so update them through your AUR helper, not
 **Prebuilt binary** (Linux, macOS or Windows, nothing else needed)
 
 1. Open the latest release on the
-   [Releases page](https://github.com/OWNER/torlink-rs/releases/latest).
+   [Releases page](https://github.com/OWNER/torlnk/releases/latest).
 2. Download the `torlnk-…` file for your system:
 
    | System | File |
@@ -47,7 +47,7 @@ Pacman owns these installs, so update them through your AUR helper, not
 **With Rust** (1.89 or newer)
 
 ```sh
-cargo install --git https://github.com/OWNER/torlink-rs --locked
+cargo install --git https://github.com/OWNER/torlnk --locked
 ```
 
 ## Update
@@ -66,7 +66,7 @@ shows a one-line notice when a newer one is out. The check sends nothing
 about you or your torrents. To turn it off, do either of these:
 
 - set `"updateCheck": false` in `config.json`
-- set `TORLINK_NO_UPDATE_CHECK=1`
+- set `TORLNK_NO_UPDATE_CHECK=1`
 
 ### For maintainers
 
@@ -80,36 +80,35 @@ about you or your torrents. To turn it off, do either of these:
 
 ## Uninstall
 
-1. Close torlink. Seeding stops when the window closes.
-2. Remove the binary:
+1. Close torlnk. Seeding stops when the window closes.
+2. Remove it the way you installed it:
 
    ```sh
-   cargo uninstall torlink
+   cargo uninstall torlnk        # cargo install
+   yay -R torlnk                 # AUR (or torlnk-bin)
+   rm ~/.local/bin/torlnk        # prebuilt binary
    ```
 
-3. Optionally, remove what it left behind. Each item lives in exactly one
-   place:
+3. Optionally, remove what it left behind. Everything is under the name
+   torlnk:
 
-   | What | Linux | macOS |
-   | --- | --- | --- |
-   | Engine state: queue, seeds, history, DHT table, update-check stamp | `~/.local/share/torlink/rs` | `~/Library/Application Support/torlink/rs` |
-   | Settings (`config.json`) | `~/.config/torlink` | `~/Library/Preferences/torlink` |
-   | Your downloads | `~/Downloads/torlink`, or the folder you chose with `o` | same |
+   | What | Linux | macOS | Windows |
+   | --- | --- | --- | --- |
+   | State: torrents, history, DHT table, update stamp | `~/.local/share/torlnk` | `~/Library/Application Support/torlnk` | `%LOCALAPPDATA%\torlnk\Data` |
+   | Settings (`config.json`) | `~/.config/torlnk` | `~/Library/Preferences/torlnk` | `%APPDATA%\torlnk\Config` |
+   | Your downloads | `~/Downloads/torlnk`, or the folder you chose with `o` | same | same |
 
-   On Windows the state is in `%LOCALAPPDATA%\torlink\Data\rs` and the
-   settings in `%APPDATA%\torlink\Config`.
+   On Linux:
 
    ```sh
-   rm -rf ~/.local/share/torlink/rs
+   rm -rf ~/.local/share/torlnk ~/.config/torlnk
    ```
 
-   **Warning:**
-   - `config.json` is shared with the Node torlink. Delete it only if you
-     do not use that version either.
-   - The downloads folder holds your files. Delete it only if you mean it.
+   **Warning:** the downloads folder holds your files. Delete it only if
+   you mean it.
 
-   If you set `TORLINK_STATE_DIR`, everything except the downloads is
-   under that folder instead.
+   If you set `TORLNK_STATE_DIR`, state and settings are under that folder
+   instead.
 
 ## Use
 
@@ -139,12 +138,11 @@ latest uploads.
 
 ## Compared with the Node version
 
-- **Shared:** `config.json`, including the default download folder and
-  extra trackers. Keys written by hand, such as `indexers` or
-  `"corners": "square"`, are kept.
-- **Separate:** the engine state, which lives in `<data dir>/rs`. The
-  torrent engine is [librqbit](https://github.com/ikatson/rqbit) instead
-  of webtorrent, so each version has its own queue.
+- **Separate:** torlnk keeps its own folders and its own torrent engine,
+  [librqbit](https://github.com/ikatson/rqbit) instead of webtorrent. It
+  can be installed beside the Node torlink without touching its files.
+  Both install a `torlnk` command, though, so only one can be on your
+  PATH (the AUR packages conflict for that reason).
 - **Not ported yet:**
   - the headless daemons (`serve`, `watch`, `files`, `seed`, `attach`,
     `--daemon`)
@@ -165,10 +163,10 @@ source is parsed.
     cargo test -- --ignored             # live download test (network)
     cargo run -- search dune            # live search
 
-Set `TORLINK_STATE_DIR` to keep all state under one throwaway folder.
+Set `TORLNK_STATE_DIR` to keep all state under one throwaway folder.
 
 ## Privacy
 
 Your files stay on your disk. Nothing goes through a central server:
-torlink talks only to the sources you search and to the torrent network.
+torlnk talks only to the sources you search and to the torrent network.
 Finished downloads keep seeding until you stop them in the Seeding tab.

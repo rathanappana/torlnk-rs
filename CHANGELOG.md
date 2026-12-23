@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to torlink-rs. The format follows
+All notable changes to torlnk. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
@@ -19,4 +19,4 @@ First release of the Rust port of torlink.
 - `torlnk <magnet|infohash|file>` opens the UI with that torrent added.
 - `torlnk update` installs the latest release, verified by sha256. A notice
   appears once a day when a newer release is out.
-- Shares `config.json` with the Node torlink.
+- Keeps its own `torlnk` folders, so it installs beside the Node torlink.

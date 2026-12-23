@@ -4,14 +4,14 @@ The AUR name `torlink` belongs to the Node.js torlink, which also installs
 `/usr/bin/torlnk`. This port therefore ships as two packages, and both conflict
 with `torlink`:
 
-| Package          | Builds from                              | For whom                    |
-|------------------|------------------------------------------|-----------------------------|
-| `torlink-rs`     | the `vX.Y.Z` tag's source tarball (cargo) | users who build from source |
-| `torlink-rs-bin` | the release's prebuilt `torlnk-<target>` | users who want no Rust toolchain |
+| Package | Builds from | For whom |
+| --- | --- | --- |
+| `torlnk` | the `vX.Y.Z` tag's source tarball (cargo) | users who build from source |
+| `torlnk-bin` | the release's prebuilt `torlnk-<target>` | users who want no Rust toolchain |
 
 pacman owns `/usr/bin/torlnk` in both. `torlnk update` refuses to touch a
 binary under `/usr/bin/`, so users update through their AUR helper
-(`yay -Syu`, `paru`), and `pacman -R torlink-rs` removes it cleanly.
+(`yay -Syu`, `paru`), and `pacman -R torlnk` removes it cleanly.
 
 ## First time
 
@@ -28,8 +28,8 @@ binary under `/usr/bin/`, so users update through their AUR helper
 3. Clone each (empty) AUR repo. Cloning a name that does not exist yet creates it on first push:
 
    ```sh
-   git clone ssh://aur@aur.archlinux.org/torlink-rs.git
-   git clone ssh://aur@aur.archlinux.org/torlink-rs-bin.git
+   git clone ssh://aur@aur.archlinux.org/torlnk.git
+   git clone ssh://aur@aur.archlinux.org/torlnk-bin.git
    ```
 4. Copy `PKGBUILD` into each and follow the release routine below.
    An AUR repo holds only `PKGBUILD` and `.SRCINFO` (no binaries, no tarballs).
@@ -40,7 +40,7 @@ Only after the `vX.Y.Z` tag is pushed **and** the release workflow has
 published its binaries (the `-bin` package downloads them):
 
 ```sh
-cd torlink-rs                     # then the same in torlink-rs-bin
+cd torlnk                     # then the same in torlnk-bin
 # 1. pkgver=X.Y.Z and pkgrel=1 in PKGBUILD
 updpkgsums                        # downloads the sources, writes real sha256sums
 makepkg --printsrcinfo > .SRCINFO
