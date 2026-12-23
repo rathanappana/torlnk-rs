@@ -234,6 +234,304 @@ pub fn merge_magnet_trackers(primary: &str, others: &[&str]) -> String {
     }
 }
 
+// ---------------------------------------------------------------- sizes and dates
+
+/// "1.4 GiB" → bytes; 0 when there is no size in it.
+pub fn parse_size(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !(b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+            continue;
+        }
+        let num_end = i + b[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit() || **c == b'.')
+            .count();
+        let mut j = num_end
+            + b[num_end..]
+                .iter()
+                .take_while(|c| c.is_ascii_whitespace())
+                .count();
+        let unit_start = j;
+        if b.get(j).is_some_and(|c| b"KMGTkmgt".contains(c)) {
+            j += 1;
+        }
+        if b.get(j).is_some_and(|c| c.eq_ignore_ascii_case(&b'i')) {
+            j += 1;
+        }
+        if b.get(j).is_some_and(|c| c.eq_ignore_ascii_case(&b'b')) {
+            let mult = match s[unit_start..=j].to_ascii_uppercase().as_str() {
+                "KIB" => 1024f64,
+                "MIB" => 1024f64.powi(2),
+                "GIB" => 1024f64.powi(3),
+                "TIB" => 1024f64.powi(4),
+                "KB" => 1e3,
+                "MB" => 1e6,
+                "GB" => 1e9,
+                "TB" => 1e12,
+                _ => 1.0,
+            };
+            // parseFloat: the longest prefix that is a number.
+            let num = &s[i..num_end];
+            let n = (1..=num.len())
+                .rev()
+                .find_map(|k| num[..k].parse::<f64>().ok());
+            return n.map_or(0, |n| (n * mult).round() as u64);
+        }
+        i = num_end;
+    }
+    0
+}
+
+/// RFC 2822, RFC 3339 / ISO 8601, or `YYYY-MM-DD HH:MM:SS` → unix seconds.
+/// A date with no zone is read as UTC.
+pub fn parse_date(s: &str) -> Option<f64> {
+    let s = s.trim();
+    iso_date(s).or_else(|| rfc2822_date(s))
+}
+
+fn digits(s: &str) -> Option<i64> {
+    (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())).then(|| s.parse().ok())?
+}
+
+// Howard Hinnant's days_from_civil.
+fn days(y: i64, m: i64, d: i64) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
+}
+
+/// "HH:MM[:SS[.frac]]" → seconds into the day.
+fn clock(t: &str) -> Option<f64> {
+    let mut p = t.split(':');
+    let h = digits(p.next()?)?;
+    let m = digits(p.next()?)?;
+    let sec = match p.next() {
+        None => 0.0,
+        Some(s) => {
+            let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+            if !frac.is_empty() {
+                digits(frac)?;
+            }
+            digits(whole)? as f64 + format!("0.{frac}0").parse::<f64>().ok()?
+        }
+    };
+    (p.next().is_none() && h < 24 && m < 60 && sec < 61.0).then(|| (h * 3600 + m * 60) as f64 + sec)
+}
+
+/// "+0100", "-05:00", "+01" → seconds east of UTC.
+fn offset(z: &str) -> Option<i64> {
+    let sign = match z.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let d = z[1..].replace(':', "");
+    let (h, m) = match d.len() {
+        2 => (digits(&d)?, 0),
+        4 => (digits(&d[..2])?, digits(&d[2..])?),
+        _ => return None,
+    };
+    Some(sign * (h * 3600 + m * 60))
+}
+
+fn iso_date(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let day = days(digits(&s[..4])?, digits(&s[5..7])?, digits(&s[8..10])?)?;
+    let rest = &s[10..];
+    let (secs, off) = if rest.is_empty() {
+        (0.0, 0)
+    } else {
+        if !matches!(b[10], b'T' | b't' | b' ') {
+            return None;
+        }
+        let t = &rest[1..];
+        if let Some(t) = t.strip_suffix(['Z', 'z']) {
+            (clock(t)?, 0)
+        } else if let Some(i) = t.rfind(['+', '-']) {
+            (clock(&t[..i])?, offset(&t[i..])?)
+        } else {
+            (clock(t)?, 0)
+        }
+    };
+    Some((day * 86400 - off) as f64 + secs)
+}
+
+fn rfc2822_date(s: &str) -> Option<f64> {
+    let mut w: Vec<&str> = s.split_whitespace().collect();
+    if w.first()
+        .is_some_and(|d| d.ends_with(',') || d.bytes().all(|c| c.is_ascii_alphabetic()))
+    {
+        w.remove(0);
+    }
+    let [d, mon, y, t, zone @ ..] = w.as_slice() else {
+        return None;
+    };
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let mon = mon.get(..3)?.to_ascii_lowercase();
+    let m = MONTHS.iter().position(|x| *x == mon)? as i64 + 1;
+    let off = match zone {
+        [] => 0,
+        [z] if ["gmt", "ut", "utc", "z"].contains(&z.to_ascii_lowercase().as_str()) => 0,
+        [z] => offset(z)?,
+        _ => return None,
+    };
+    let day = days(digits(y)?, m, digits(d)?)?;
+    Some((day * 86400 - off) as f64 + clock(t)?)
+}
+
+// ---------------------------------------------------------------- http
+
+const USER_AGENT: &str = "torlink (+https://www.npmjs.com/package/torlnk)";
+const RETRY_STATUS: [u16; 7] = [408, 425, 429, 500, 502, 503, 504];
+const BASE_MS: u64 = 500;
+const CAP_MS: u64 = 20_000;
+
+/// A failed request. Status 0 means no HTTP answer at all.
+#[derive(Debug, Clone)]
+pub struct HttpError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn fail(status: u16, message: String) -> HttpError {
+    HttpError { status, message }
+}
+
+fn client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("the TLS backend loads")
+    })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn parse_retry_after(v: &str) -> Option<u64> {
+    let v = v.trim();
+    match digits(v) {
+        Some(n) => Some(n as u64 * 1000),
+        None => parse_date(v).map(|t| ((t * 1000.0) as u64).saturating_sub(now_ms())),
+    }
+}
+
+fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> std::time::Duration {
+    use std::hash::{BuildHasher, RandomState};
+    let exp = CAP_MS.min(BASE_MS << attempt.min(20));
+    let jitter = RandomState::new().hash_one(now_ms()) % exp;
+    std::time::Duration::from_millis(jitter.max(retry_after_ms.unwrap_or(0)))
+}
+
+/// GET with retries on transient statuses and network errors, exponential
+/// backoff with jitter. Any other status, 4xx included, is handed back.
+async fn get(url: &str, retries: u32, accept_json: bool) -> Result<reqwest::Response, HttpError> {
+    let mut attempt = 0;
+    loop {
+        let mut req = client().get(url);
+        if accept_json {
+            req = req.header("accept", "application/json");
+        }
+        let res = match req.send().await {
+            Ok(res) => res,
+            Err(_) if attempt < retries => {
+                tokio::time::sleep(backoff(attempt, None)).await;
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(fail(0, e.to_string())),
+        };
+        let status = res.status().as_u16();
+        if !RETRY_STATUS.contains(&status) {
+            return Ok(res);
+        }
+        let header = |name| {
+            res.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let server = header("server").to_lowercase();
+        if status == 503 && (server.contains("ddos-guard") || server.contains("cloudflare")) {
+            return Err(fail(
+                status,
+                format!("Request to {url} blocked by {server} (HTTP 503)."),
+            ));
+        }
+        if attempt >= retries {
+            return Err(fail(
+                status,
+                format!("Request to {url} failed after {retries} retries (HTTP {status})."),
+            ));
+        }
+        let after = parse_retry_after(&header("retry-after"));
+        if let Some(ms) = after.filter(|ms| *ms > CAP_MS) {
+            return Err(fail(
+                status,
+                format!(
+                    "Request to {url} was told to retry in {}s (HTTP {status}).",
+                    ms.div_ceil(1000)
+                ),
+            ));
+        }
+        tokio::time::sleep(backoff(attempt, after)).await;
+        attempt += 1;
+    }
+}
+
+/// The body of a 2xx answer; anything else is "{label} returned {status}".
+pub async fn fetch_text(
+    url: &str,
+    retries: u32,
+    label: &str,
+    accept_json: bool,
+) -> Result<String, HttpError> {
+    let res = get(url, retries, accept_json).await?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(fail(
+            status.as_u16(),
+            format!("{label} returned {}", status.as_u16()),
+        ));
+    }
+    res.text().await.map_err(|e| fail(0, e.to_string()))
+}
+
+pub async fn fetch_json(
+    url: &str,
+    retries: u32,
+    label: &str,
+    accept_json: bool,
+) -> Result<serde_json::Value, HttpError> {
+    let body = fetch_text(url, retries, label, accept_json).await?;
+    serde_json::from_str(&body).map_err(|e| fail(0, format!("{label} answered with bad JSON: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +570,38 @@ mod tests {
             format!("{a}&tr=udp%3A%2F%2Fb")
         );
         assert_eq!(merge_magnet_trackers("not a magnet", &[&b]), "not a magnet");
+    }
+
+    #[test]
+    fn dates_and_sizes() {
+        assert_eq!(
+            parse_date("Fri, 29 Sep 2023 16:03:17 -0000"),
+            Some(1696003397.0)
+        );
+        assert_eq!(
+            parse_date("Sat, 11 Apr 2026 21:34:00 -0600"),
+            Some(1775964840.0)
+        );
+        assert_eq!(
+            parse_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784111777.0)
+        );
+        assert_eq!(
+            parse_date("2026-01-23T22:28:03.159398+00:00").map(f64::floor),
+            Some(1769207283.0)
+        );
+        assert_eq!(parse_date("2026-12-03T20:33:27Z"), Some(1796330007.0));
+        assert_eq!(
+            parse_date("2024-12-22 17:31:02"),
+            parse_date("Sun, 22 Dec 2024 17:31:02 +0000")
+        );
+        assert_eq!(parse_date("not a date"), None);
+        assert_eq!(parse_date(""), None);
+
+        assert_eq!(parse_size("1.4 GiB"), 1503238554);
+        assert_eq!(parse_size("Size: 700 MB"), 700_000_000);
+        assert_eq!(parse_size("12kib"), 12288);
+        assert_eq!(parse_size("unknown"), 0);
     }
 
     #[test]
