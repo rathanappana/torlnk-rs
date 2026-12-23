@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+mod sites;
+
 /// One torrent as a source reports it. Field order is the JSON key order.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
