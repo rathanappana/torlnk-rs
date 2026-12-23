@@ -14,6 +14,52 @@ cargo install --path .
 torlnk
 ```
 
+## Update
+
+There is no auto-update and no update check: torlink never phones home.
+To update, pull and reinstall:
+
+```sh
+git pull
+cargo install --path .
+torlnk --version
+```
+
+Your downloads, seeds and settings carry over.
+
+## Uninstall
+
+1. Close torlink. Seeding stops when the window closes.
+2. Remove the binary:
+
+   ```sh
+   cargo uninstall torlink
+   ```
+
+3. Optionally, remove what it left behind. Each item lives in exactly one
+   place:
+
+   | What | Linux | macOS |
+   | --- | --- | --- |
+   | Engine state: queue, seeds, history, DHT table | `~/.local/share/torlink/rs` | `~/Library/Application Support/torlink/rs` |
+   | Settings (`config.json`) | `~/.config/torlink` | `~/Library/Preferences/torlink` |
+   | Your downloads | `~/Downloads/torlink`, or the folder you chose with `o` | same |
+
+   On Windows the state is in `%LOCALAPPDATA%\torlink\Data\rs` and the
+   settings in `%APPDATA%\torlink\Config`.
+
+   ```sh
+   rm -rf ~/.local/share/torlink/rs
+   ```
+
+   **Warning:**
+   - `config.json` is shared with the Node torlink. Delete it only if you
+     do not use that version either.
+   - The downloads folder holds your files. Delete it only if you mean it.
+
+   If you set `TORLINK_STATE_DIR`, everything except the downloads is
+   under that folder instead.
+
 ## Use
 
     torlnk                         open the TUI
