@@ -1,0 +1,75 @@
+# Design decisions
+
+Decisions were made by a small council of review agents, each arguing one
+seat (engine, scope, source parity), and settled here. Each entry says what
+was decided, what was rejected, and why.
+
+## D1. Torrent engine: librqbit 9
+
+- Chosen: `librqbit` with `default-features = false` and rustls.
+- Rejected:
+  - `cratetorrent` (last release 2020, no magnets or DHT).
+  - Smaller young crates.
+  - libtorrent bindings (C++ and Boost toolchain).
+- Why: librqbit covers magnets, DHT, trackers, pause/resume, fastresume,
+  interface binding (`bind_device_name`) and torrent creation. It also has
+  real users.
+- What we write ourselves: seed-time limits, a stats poller (it has no
+  events), and a session rebuild when the bound interface comes back.
+
+## D2. Engine state belongs to librqbit; ours stays small
+
+- The scope seat argued for our own JSON files as the source of truth. The
+  engine seat argued for librqbit's JSON persistence with fastresume.
+- Chosen: librqbit persistence. It already stores the piece bitfields and
+  the paused state. Rewriting that is code with no gain.
+- torlink keeps only what librqbit cannot know: `history.json`, the list of
+  finished downloads shown in the UI.
+- Engine state lives in `<data>/rs/` so it never clobbers the Node build's
+  `queue.json` and `seeds.json`. Only `config.json` is shared, and it is
+  merge-saved.
+- Not done: importing a Node queue. Add it if anyone migrates mid-download.
+
+## D3. Scope of v1
+
+- Port:
+  - search over the seven built-in sources
+  - headless `torlnk search` JSON
+  - adding a magnet, infohash or `.torrent`
+  - the download queue with pause/resume/cancel
+  - seeding after completion
+  - the TUI with search, downloads, seeding, folder change and help
+- Later:
+  - the `serve`, `watch`, `files`, `seed`, `attach` and `--daemon` modes
+  - custom feed indexers
+  - interface and port flags
+  - `playlist.m3u`, `.torrent` export, filter and sort cycling
+- Dropped as Node-only workarounds:
+  - the webrtc stubs
+  - bootguard
+  - the crash log
+  - the update checker
+  - snow and sheen
+  - the handoff socket (a lock file is enough)
+
+## D4. Dependencies are kept to what earns its place
+
+- Kept: `librqbit`, `tokio`, `reqwest` (rustls, already pulled in by
+  librqbit), `ratatui` (we use its re-exported crossterm), `serde` and
+  `serde_json`.
+- Rejected:
+  - `clap`: about 6 flags fit a short match.
+  - `directories`: its paths differ from env-paths, and users would lose
+    their config.
+  - `quick-xml`: the Node code parses RSS with string splits, and so do we.
+  - `chrono`: only RFC 2822 and RFC 3339 dates need parsing, and a short
+    function does that.
+  - `anyhow` / `thiserror`: a boxed error is enough.
+
+## D5. Async model
+
+- librqbit needs tokio, so the whole binary runs on one tokio runtime.
+- The TUI draws on a tick, at about 4 Hz, and reads engine stats on each
+  tick.
+- Searches run as tasks that send rows back over an mpsc channel, so
+  results stream in per source as in the Node version.
