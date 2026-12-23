@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Terminal torrent finder and downloader (Rust port of torlink)"
-# The public repo. `torlnk update` and the update notice read it; the OWNER placeholder keeps both off.
-repository = "https://github.com/OWNER/torlnk"
+# The public repo. `torlnk update`, the update notice and the User-Agent read it.
+repository = "https://github.com/rathanappana/torlnk-rs"
 readme = "README.md"
 keywords = ["torrent", "bittorrent", "tui", "magnet", "downloader"]
 categories = ["command-line-utilities"]

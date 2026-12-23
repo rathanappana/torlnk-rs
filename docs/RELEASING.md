@@ -16,26 +16,13 @@
 
 ## First publish (once)
 
-The placeholder `OWNER` stands for your GitHub username in five files.
-Replace it everywhere with one command, then check that nothing is left:
-
-```sh
-git grep -l OWNER -- Cargo.toml README.md packaging | xargs sed -i 's/OWNER/your-github-name/g'
-git grep -n OWNER -- Cargo.toml README.md packaging   # prints nothing when done
-```
-
-Then:
-
-1. Set the `# Maintainer:` line in both PKGBUILDs.
-2. Commit, create the empty `torlnk` repo on GitHub, and push:
-
+1. Push `main`:
    ```sh
-   git remote add origin git@github.com:your-github-name/torlnk.git
    git push -u origin main
    ```
+2. Wait until CI is green in the Actions tab, then cut `v0.1.0` as below.
 
-3. Wait until CI is green, then cut `v0.1.0` as below.
-
+## Cutting a release
 
 Run these from a clean `main` where CI is green.
 
@@ -64,7 +51,6 @@ Run these from a clean `main` where CI is green.
    ```sh
    cargo publish --dry-run && cargo publish
    ```
-8. **AUR:** follow `packaging/aur/README.md`.
 
 ## When a release build fails
 
@@ -78,5 +64,5 @@ git push origin :v0.2.0
 
 Then tag the fixed commit and push again.
 
-Never move a tag after its release is published: users and the AUR
-already pinned its checksums. Release a new patch version instead.
+Never move a tag after its release is published: users and
+packagers already pinned its checksums. Release a new patch version instead.
