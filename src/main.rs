@@ -14,8 +14,8 @@ usage:
                                  print one JSON document of merged results
   torlnk update                  replace this binary with the latest release
 
-state: config.json and engine state follow the Node torlink's folders;
-TORLINK_STATE_DIR moves them all under one folder.";
+state: ~/.config/torlnk and ~/.local/share/torlnk (Linux);
+TORLNK_STATE_DIR moves both under one folder.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
@@ -76,13 +76,13 @@ async fn main() {
 
 async fn open(add: Option<String>) -> Result<(), engine::Error> {
     // Two windows on one engine state would corrupt it; the OS drops the lock if we crash.
-    let dir = config::data_dir().join("rs");
+    let dir = config::data_dir();
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::File::create(dir.join("lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            return Err("torlink is already open in another window".into());
+            return Err("torlnk is already open in another window".into());
         }
         Err(std::fs::TryLockError::Error(e)) => {
             return Err(format!("could not lock {}: {e}", dir.display()).into());

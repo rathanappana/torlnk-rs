@@ -934,7 +934,7 @@ mod tests {
             (out[0].info_hash.as_str(), out[0].name.as_str()),
             ("aa", "file.mkv")
         );
-        // No magnet from the API: torlink builds one.
+        // No magnet from the API: torlnk builds one.
         assert!(
             out[0]
                 .magnet

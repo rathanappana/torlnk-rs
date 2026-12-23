@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const TARGET: &str = env!("TORLINK_TARGET");
+const TARGET: &str = env!("TORLNK_TARGET");
 const DAY_SECS: u64 = 24 * 60 * 60;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -62,7 +62,7 @@ fn now_secs() -> u64 {
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(format!("torlink/{VERSION} (+{REPOSITORY})"))
+        .user_agent(format!("torlnk/{VERSION} (+{REPOSITORY})"))
         .timeout(Duration::from_secs(120))
         .build()
         .expect("static client settings are valid")
@@ -115,10 +115,10 @@ fn asset_name() -> String {
 
 /// The TUI's once-a-day check. Some(tag) when a newer release is out. Never errors:
 /// an update check is not worth a single word on screen when offline.
-/// Off with `"updateCheck": false` in config.json or TORLINK_NO_UPDATE_CHECK=1.
+/// Off with `"updateCheck": false` in config.json or TORLNK_NO_UPDATE_CHECK=1.
 pub async fn check() -> Option<String> {
     let repo = github_repo(REPOSITORY)?;
-    if std::env::var_os("TORLINK_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty() && v != "0") {
+    if std::env::var_os("TORLNK_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty() && v != "0") {
         return None;
     }
     let cfg: Value = std::fs::read_to_string(config::config_file())
@@ -128,7 +128,7 @@ pub async fn check() -> Option<String> {
     if cfg["updateCheck"] == false {
         return None;
     }
-    let stamp = config::data_dir().join("rs").join("update.json");
+    let stamp = config::data_dir().join("update.json");
     let saved: Value = std::fs::read(&stamp)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -256,14 +256,14 @@ mod tests {
     #[test]
     fn repo_from_url() {
         assert_eq!(
-            github_repo("https://github.com/me/torlink-rs").as_deref(),
-            Some("me/torlink-rs")
+            github_repo("https://github.com/me/torlnk").as_deref(),
+            Some("me/torlnk")
         );
         assert_eq!(
-            github_repo("https://github.com/me/torlink-rs.git/").as_deref(),
-            Some("me/torlink-rs")
+            github_repo("https://github.com/me/torlnk.git/").as_deref(),
+            Some("me/torlnk")
         );
-        assert_eq!(github_repo("https://github.com/OWNER/torlink-rs"), None);
+        assert_eq!(github_repo("https://github.com/OWNER/torlnk"), None);
         assert_eq!(github_repo("https://gitlab.com/me/x"), None);
         assert_eq!(github_repo("https://github.com/me"), None);
         assert_eq!(github_repo("https://github.com/me/x/tree/main"), None);
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn swaps_file_in_place() {
-        let dir = std::env::temp_dir().join(format!("torlink-update-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("torlnk-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("torlnk");
         std::fs::write(&exe, b"old").unwrap();
