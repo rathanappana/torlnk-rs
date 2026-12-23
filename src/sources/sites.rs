@@ -1,8 +1,8 @@
 //! One fetch and one pure parser per site. The parsers are what the tests pin.
 
 use super::{
-    HttpError, TorrentResult, euri, fetch_json, fetch_text, parse_date, parse_magnet, parse_size,
-    query,
+    HttpError, TorrentResult, euri, fetch_json, fetch_text, normalize_info_hash, parse_date,
+    parse_magnet, parse_size, query,
 };
 use serde_json::Value;
 use std::sync::Mutex;
@@ -283,15 +283,15 @@ pub async fn nyaa(q: &str) -> Found {
     Ok(nyaa_parse(&fetch_text(&url, 5, "Nyaa", false).await?))
 }
 
+/// The text between the first `open` and the `close` after it.
+fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let rest = &s[s.find(open)? + open.len()..];
+    Some(&rest[..rest.find(close)?])
+}
+
 /// The trimmed text of the first `<name>…</name>`, CDATA unwrapped.
 fn tag<'a>(item: &'a str, name: &str) -> &'a str {
-    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-    let Some(rest) = item.find(&open).map(|i| &item[i + open.len()..]) else {
-        return "";
-    };
-    let Some(inner) = rest.find(&close).map(|j| &rest[..j]) else {
-        return "";
-    };
+    let inner = between(item, &format!("<{name}>"), &format!("</{name}>")).unwrap_or("");
     let inner = inner.strip_prefix("<![CDATA[").unwrap_or(inner);
     inner.strip_suffix("]]>").unwrap_or(inner).trim()
 }
@@ -397,6 +397,125 @@ fn subsplease_parse(v: &Value) -> Vec<TorrentResult> {
                 magnet: magnet.to_string(),
                 added: parse_date(text(e, "release_date")),
                 ..TorrentResult::new("subsplease", String::new(), String::new())
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- BitTorrented
+
+pub async fn bittorrented(q: &str) -> Found {
+    // Shorter queries match half the index; the site refuses them anyway.
+    if q.chars().count() < 3 {
+        return Ok(vec![]);
+    }
+    let params = query(&[
+        ("q", q),
+        ("type", "video"),
+        ("limit", "50"),
+        ("sortBy", "seeders"),
+        ("sortOrder", "desc"),
+    ]);
+    let url = format!("https://bittorrented.com/api/search/torrents?{params}");
+    Ok(bittorrented_parse(
+        &fetch_json(&url, 1, "BitTorrented", true).await?,
+    ))
+}
+
+fn bittorrented_parse(v: &Value) -> Vec<TorrentResult> {
+    list(v.get("results"))
+        .filter_map(|t| {
+            let hash = text(t, "torrent_infohash").to_lowercase();
+            if hash.len() != 40 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            let name = Some(text(t, "torrent_name"))
+                .filter(|n| !n.is_empty())
+                .map_or_else(|| hash.clone(), String::from);
+            Some(TorrentResult {
+                size_bytes: num(t.get("torrent_total_size")) as u64,
+                seeders: num(t.get("torrent_seeders")) as u64,
+                leechers: num(t.get("torrent_leechers")) as u64,
+                num_files: t.get("torrent_file_count").and_then(Value::as_u64),
+                added: parse_date(text(t, "torrent_created_at")).map(f64::floor),
+                ..TorrentResult::new("bittorrented", hash, name)
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- FitGirl (WordPress RSS)
+
+const FITGIRL: &str = "https://fitgirl-repacks.site";
+const WP_FEED_PAGE_SIZE: usize = 10;
+
+fn feed_url(base: &str, q: &str, page: u32) -> String {
+    let url = if q.is_empty() {
+        format!("{base}/feed/")
+    } else {
+        format!("{base}/?s={}&feed=rss2&orderby=relevance", euri(q))
+    };
+    match page {
+        0 | 1 => url,
+        _ => format!("{url}{}paged={page}", if q.is_empty() { "?" } else { "&" }),
+    }
+}
+
+/// Page 1 of the feed, and pages 2 and 3 too when page 1 was full.
+pub async fn fitgirl(q: &str) -> Found {
+    const LABEL: &str = "fitgirl feed";
+    let first = fetch_text(&feed_url(FITGIRL, q, 1), 5, LABEL, false).await?;
+    let mut rows = rss_parse(&first, "fitgirl");
+    // News posts count toward a full page even though they carry no magnet.
+    if first.matches("<item>").count() < WP_FEED_PAGE_SIZE {
+        return Ok(rows);
+    }
+    let deeper = all((2..=3).map(|p| {
+        let url = feed_url(FITGIRL, q, p);
+        async move { fetch_text(&url, 2, LABEL, false).await }
+    }));
+    let mut seen: Vec<String> = rows.iter().map(|r| r.info_hash.clone()).collect();
+    for page in deeper.await {
+        for r in rss_parse(&page.unwrap_or_default(), "fitgirl") {
+            if !seen.contains(&r.info_hash) {
+                seen.push(r.info_hash.clone());
+                rows.push(r);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn rss_parse(xml: &str, source: &'static str) -> Vec<TorrentResult> {
+    const HREF: &str = "href=\"";
+    xml.split("<item>")
+        .skip(1)
+        .filter_map(|item| {
+            let at = item
+                .to_ascii_lowercase()
+                .find("href=\"magnet:?xt=urn:btih:")?
+                + HREF.len();
+            let raw = &item[at..];
+            let raw = &raw[..raw.find('"')?];
+            if raw.len() <= "magnet:?xt=urn:btih:".len() {
+                return None;
+            }
+            let magnet = unescape_entities(raw);
+            let hash = &magnet[magnet.find("urn:btih:")? + 9..];
+            let hash = &hash[..hash
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(hash.len())];
+            if hash.is_empty() {
+                return None;
+            }
+            let title = between(item, "<title>", "</title>").filter(|t| !t.contains('\n'));
+            let date = between(item, "<pubDate>", "</pubDate>").unwrap_or("");
+            Some(TorrentResult {
+                info_hash: normalize_info_hash(hash),
+                name: unescape_entities(title.unwrap_or("Unknown Title")),
+                added: Some(parse_date(date).unwrap_or(0.0)),
+                magnet,
+                ..TorrentResult::new(source, String::new(), String::new())
             })
         })
         .collect()
@@ -510,5 +629,61 @@ mod tests {
         assert!(r.magnet.contains("AAAA&dn=y"));
         assert_eq!(r.added, parse_date("2024-03-22T16:00:00Z"));
         assert!(subsplease_parse(&json!([])).is_empty());
+    }
+
+    #[test]
+    fn bittorrented_rows() {
+        let v = parse(
+            r#"{"results":[{"torrent_infohash":"4E60BE2D0B87C93EA6FC20D123D74BF9E9379999","torrent_name":"Old School (2003)","torrent_total_size":733698385,"torrent_seeders":41,"torrent_leechers":5,"torrent_file_count":6,"torrent_created_at":"2026-01-23T22:28:03.159398+00:00"},
+            {"torrent_infohash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","torrent_seeders":null},
+            {"torrent_infohash":"tooshort","torrent_name":"x"},{"torrent_name":"no hash"}]}"#,
+        );
+        let rows = bittorrented_parse(&v);
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(r.info_hash, "4e60be2d0b87c93ea6fc20d123d74bf9e9379999");
+        assert_eq!(
+            (r.size_bytes, r.seeders, r.leechers, r.num_files),
+            (733698385, 41, 5, Some(6))
+        );
+        assert_eq!(r.added, Some(1769207283.0));
+        let r = &rows[1];
+        assert_eq!(
+            (r.name.as_str(), r.seeders, r.leechers, r.size_bytes),
+            ("a".repeat(40).as_str(), 0, 0, 0)
+        );
+        assert_eq!(r.added, None);
+    }
+
+    #[test]
+    fn fitgirl_rss() {
+        assert_eq!(feed_url("https://x.site", "", 1), "https://x.site/feed/");
+        assert_eq!(
+            feed_url("https://x.site", "", 2),
+            "https://x.site/feed/?paged=2"
+        );
+        assert_eq!(
+            feed_url("https://x.site", "elden ring", 3),
+            "https://x.site/?s=elden%20ring&feed=rss2&orderby=relevance&paged=3"
+        );
+        assert_eq!(
+            unescape_entities("a &amp; b &#8211; c&#8217;s"),
+            "a & b - c's"
+        );
+
+        let xml = r#"<rss><channel><item><title>Game &#8211; Deluxe</title><pubDate>Tue, 30 Jun 2026 00:00:00 +0000</pubDate><a href="magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U&amp;dn=x">magnet</a></item><item><title>News</title><pubDate>not a date</pubDate></item><item><title>Bad date</title><pubDate>not a date</pubDate><a href="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">m</a></item></channel></rss>"#;
+        let rows = rss_parse(xml, "fitgirl");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].info_hash,
+            "6162636465666768696a6b6c6d6e6f7071727374"
+        );
+        assert_eq!(
+            rows[0].magnet,
+            "magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U&dn=x"
+        );
+        assert_eq!(rows[0].name, "Game - Deluxe");
+        assert_eq!(rows[0].added, parse_date("2026-06-30"));
+        assert_eq!((rows[1].added, rows[1].seeders), (Some(0.0), 0));
     }
 }
