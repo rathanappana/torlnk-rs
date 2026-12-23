@@ -3780,7 +3780,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "torlink"
+name = "torlnk"
 version = "0.1.0"
 dependencies = [
  "librqbit",
