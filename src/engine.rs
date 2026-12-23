@@ -196,14 +196,19 @@ impl Engine {
         Ok(self.session.unpause(&self.handle(id)?).await?)
     }
 
-    /// Forget a torrent. Files stay unless `delete_files`.
-    /// Forget a torrent. `delete_files` is a request, not an order: the files stay
-    /// if the torrent has every byte, decided here on the live stats at the last
-    /// moment, so no stale UI row can delete a finished download.
+    /// Remove a torrent from torlnk entirely: it stops seeding and leaves the
+    /// recently downloaded list too, so nothing of it stays on screen.
+    ///
+    /// `delete_files` is a request, not an order. The files stay if the torrent has
+    /// every byte; that is decided here on the live stats at the last moment, so no
+    /// stale UI row can delete a finished download.
     pub async fn remove(&self, id: usize, delete_files: bool) -> Result<(), Error> {
-        let s = self.handle(id)?.stats();
+        let t = self.handle(id)?;
+        let s = t.stats();
         let delete = delete_files && !s.finished && s.progress_bytes < s.total_bytes;
-        Ok(self.session.delete(TorrentIdOrHash::Id(id), delete).await?)
+        self.session.delete(TorrentIdOrHash::Id(id), delete).await?;
+        self.forget_history(&t.info_hash().as_string());
+        Ok(())
     }
 
     /// Every torrent in the session, oldest first. Records newly finished ones in history.
@@ -491,6 +496,55 @@ mod tests {
         assert_eq!(on_disk(), vec![hist("a"), hist("c")]);
         e.clear_history();
         assert!(e.history().is_empty() && on_disk().is_empty());
+        e.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Offline: seed a local file, then remove it asking for its files to go.
+    /// The seed and its history row go; the finished file stays.
+    #[tokio::test]
+    async fn removing_a_seed_keeps_its_files_and_clears_its_history() {
+        let root = std::env::temp_dir().join(format!("torlnk-engine-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("share").join("album");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("track.txt"), vec![7u8; 100_000]).unwrap();
+        let e = Engine::start_in(root.join("dl"), root.join("state"))
+            .await
+            .unwrap();
+
+        let (created, handle) = e
+            .session
+            .create_and_serve_torrent(
+                &data,
+                librqbit::CreateTorrentOptions {
+                    name: None,
+                    trackers: vec![],
+                    piece_length: None,
+                },
+            )
+            .await
+            .map_err(|err| format!("{err}"))
+            .unwrap();
+        let hash = created.info_hash().as_string();
+        e.history.lock().unwrap().push(HistoryItem {
+            info_hash: hash.clone(),
+            ..hist("x")
+        });
+        handle.wait_until_completed().await.unwrap();
+        let id = e.items().iter().find(|i| i.info_hash == hash).unwrap().id;
+
+        e.remove(id, true).await.unwrap();
+        assert!(e.items().is_empty(), "seed is gone");
+        assert!(
+            e.history().iter().all(|h| h.info_hash != hash),
+            "history row is gone"
+        );
+        assert_eq!(
+            std::fs::read(data.join("track.txt")).unwrap().len(),
+            100_000,
+            "file stays"
+        );
         e.stop().await;
         let _ = std::fs::remove_dir_all(root);
     }
