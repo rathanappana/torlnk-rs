@@ -62,8 +62,11 @@ fn now_secs() -> u64 {
 
 fn client() -> reqwest::Client {
     let mut b = reqwest::Client::builder()
-        .user_agent(format!("torlnk/{VERSION} (+{REPOSITORY})"))
-        .timeout(Duration::from_secs(120));
+        .user_agent(crate::sources::USER_AGENT)
+        .timeout(Duration::from_secs(120))
+        // GitHub only, and never over plain http, redirects included.
+        .https_only(true)
+        .referer(false);
     if let Some(p) = crate::config::proxy() {
         b = b.proxy(reqwest::Proxy::all(p).expect("config::proxy validated it"));
     }
@@ -90,7 +93,8 @@ async fn latest(repo: &str) -> Result<Release, Error> {
         return Err(format!("{repo} has no published release yet").into());
     }
     let res = res.error_for_status()?;
-    parse_release(&res.text().await?, repo, &asset_name())
+    let json = crate::sources::body(res, 1 << 20).await?;
+    parse_release(&String::from_utf8_lossy(&json), repo, &asset_name())
 }
 
 /// Only download URLs under this repo's own releases count.
@@ -164,7 +168,14 @@ pub async fn run() -> Result<(), Error> {
         "updates are off in this build: set `repository` in Cargo.toml to the public GitHub URL and rebuild",
     )?;
     let exe = std::env::current_exe()?;
-    let managed = ["/Cellar/", "/nix/store/", "/usr/bin/", "/usr/local/Cellar/"];
+    let managed = [
+        "/Cellar/",
+        "/nix/store/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/usr/local/Cellar/",
+        "/snap/",
+    ];
     if let Some(m) = managed.iter().find(|m| exe.to_string_lossy().contains(*m)) {
         return Err(format!(
             "{} is managed by a package manager ({m}); update torlnk through it",
@@ -189,13 +200,9 @@ pub async fn run() -> Result<(), Error> {
     let result = async {
         println!("Downloading torlnk {tag} for {TARGET}…");
         let get = |u: String| async move {
-            client()
-                .get(u)
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await
+            let res = client().get(u).send().await?.error_for_status()?;
+            // Far above any real binary; stops a release from filling the disk.
+            Ok::<_, Error>(crate::sources::body(res, 64 << 20).await?)
         };
         let (bytes, sha) = (get(url).await?, get(sha_url).await?);
         let want = String::from_utf8_lossy(&sha)

@@ -815,8 +815,13 @@ mod tests {
             .await
             .unwrap();
         let magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=wss%3A%2F%2Ftracker.webtorrent.dev";
-        let hash = engine.add(magnet, None, &[]).await.unwrap();
+        let chosen = root.join("chosen");
+        let hash = engine.add(magnet, Some(&chosen), &[]).await.unwrap();
         assert_eq!(hash, "08ada5a7a6183aae1e09d831df6748d566095a10");
+        assert!(
+            chosen.join("Sintel").is_dir(),
+            "a chosen folder gets a subfolder per torrent"
+        );
 
         let mut got = 0;
         for _ in 0..90 {
