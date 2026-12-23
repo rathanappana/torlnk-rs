@@ -81,7 +81,10 @@ impl Engine {
     /// Start the session in `download_dir`, restoring every torrent from the last run.
     pub async fn start(download_dir: PathBuf) -> Result<Self, Error> {
         // Our own subfolder, so the Node build's queue.json and seeds.json are never touched.
-        let state = config::data_dir().join("rs");
+        Self::start_in(download_dir, config::data_dir().join("rs")).await
+    }
+
+    async fn start_in(download_dir: PathBuf, state: PathBuf) -> Result<Self, Error> {
         std::fs::create_dir_all(&download_dir)?;
         let session = Session::new_with_opts(
             download_dir.clone(),
@@ -227,11 +230,7 @@ impl Engine {
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for i in items {
-            if i.total_bytes == 0 || i.done_bytes < i.total_bytes {
-                incomplete.insert(i.info_hash.clone());
-                continue;
-            }
-            if !incomplete.remove(&i.info_hash) {
+            if !finished_now(&mut incomplete, i) {
                 continue;
             }
             let dir = self
@@ -239,9 +238,8 @@ impl Engine {
                 .get(TorrentIdOrHash::Id(i.id))
                 .map(|t| t.output_folder().to_path_buf())
                 .unwrap_or_else(|| self.default_dir.clone());
-            h.retain(|x| x.info_hash != i.info_hash);
-            h.insert(
-                0,
+            push_history(
+                &mut h,
                 HistoryItem {
                     info_hash: i.info_hash.clone(),
                     name: i.name.clone(),
@@ -253,13 +251,39 @@ impl Engine {
             changed = true;
         }
         if changed {
-            h.truncate(HISTORY_CAP);
             save_history(&self.history_file, &h);
         }
     }
 
     pub async fn stop(&self) {
         self.session.stop().await;
+    }
+}
+
+/// Whether `i` finished in front of us: seen incomplete earlier this run, complete now.
+fn finished_now(incomplete: &mut HashSet<String>, i: &Item) -> bool {
+    if i.total_bytes == 0 || i.done_bytes < i.total_bytes {
+        incomplete.insert(i.info_hash.clone());
+        return false;
+    }
+    incomplete.remove(&i.info_hash)
+}
+
+/// Newest first, one entry per hash, at most HISTORY_CAP.
+fn push_history(h: &mut Vec<HistoryItem>, item: HistoryItem) {
+    h.retain(|x| x.info_hash != item.info_hash);
+    h.insert(0, item);
+    h.truncate(HISTORY_CAP);
+}
+
+fn state_of(state: &TorrentStatsState, error: bool, finished: bool) -> State {
+    match (state, error, finished) {
+        (_, true, _) | (TorrentStatsState::Error, ..) => State::Failed,
+        (TorrentStatsState::Paused, ..) => State::Paused,
+        (TorrentStatsState::Initializing { paused: true }, ..) => State::Paused,
+        (TorrentStatsState::Initializing { .. }, ..) => State::Starting,
+        (TorrentStatsState::Live, _, true) => State::Seeding,
+        (TorrentStatsState::Live, _, false) => State::Downloading,
     }
 }
 
@@ -273,14 +297,7 @@ fn save_history(path: &Path, items: &[HistoryItem]) {
 fn item(id: usize, t: &ManagedTorrent) -> Item {
     let s = t.stats();
     let live = s.live.as_ref();
-    let state = match (&s.state, s.error.is_some(), s.finished) {
-        (_, true, _) | (TorrentStatsState::Error, ..) => State::Failed,
-        (TorrentStatsState::Paused, ..) => State::Paused,
-        (TorrentStatsState::Initializing { paused: true }, ..) => State::Paused,
-        (TorrentStatsState::Initializing { .. }, ..) => State::Starting,
-        (TorrentStatsState::Live, _, true) => State::Seeding,
-        (TorrentStatsState::Live, _, false) => State::Downloading,
-    };
+    let state = state_of(&s.state, s.error.is_some(), s.finished);
     Item {
         id,
         info_hash: t.info_hash().as_string(),
