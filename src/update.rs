@@ -61,11 +61,13 @@ fn now_secs() -> u64 {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    let mut b = reqwest::Client::builder()
         .user_agent(format!("torlnk/{VERSION} (+{REPOSITORY})"))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .expect("static client settings are valid")
+        .timeout(Duration::from_secs(120));
+    if let Some(p) = crate::config::proxy() {
+        b = b.proxy(reqwest::Proxy::all(p).expect("config::proxy validated it"));
+    }
+    b.build().expect("static client settings are valid")
 }
 
 #[derive(Debug, PartialEq)]

@@ -130,6 +130,60 @@ fn decode(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// The SOCKS5 proxy every connection goes through, when one is set:
+/// TORLNK_PROXY, else `"proxy"` in config.json.
+///
+/// A value that is set but unusable ends the program. A privacy setting must
+/// fail closed: a typo must never mean "connect directly".
+pub fn proxy() -> Option<String> {
+    static PROXY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PROXY
+        .get_or_init(|| {
+            // Tests must not pick up the developer's own proxy.
+            if cfg!(test) {
+                return None;
+            }
+            let raw = var("TORLNK_PROXY")
+                .map(|v| v.to_string_lossy().into_owned())
+                .or_else(|| {
+                    let text = decode(&fs::read(config_file()).ok()?)?;
+                    let v: Value = serde_json::from_str(&text).ok()?;
+                    v["proxy"].as_str().map(String::from)
+                });
+            parse_proxy(raw.as_deref().unwrap_or("")).unwrap_or_else(|e| {
+                eprintln!("torlnk: {e}");
+                std::process::exit(2)
+            })
+        })
+        .clone()
+}
+
+/// `socks5://[user:pass@]host:port`, normalised to `socks5h://` so that host
+/// names are resolved by the proxy and never by the local DNS. Empty is "no proxy".
+fn parse_proxy(raw: &str) -> Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let bad = || {
+        // The value may hold a password, so the message does not echo it.
+        "the proxy setting must look like socks5://host:port \
+         or socks5://user:password@host:port; refusing to connect without it"
+            .to_string()
+    };
+    let rest = raw
+        .strip_prefix("socks5h://")
+        .or_else(|| raw.strip_prefix("socks5://"))
+        .ok_or_else(bad)?;
+    let host_port = rest.rsplit_once('@').map_or(rest, |(_, hp)| hp);
+    let (host, port) = host_port.rsplit_once(':').ok_or_else(bad)?;
+    if host.is_empty() || port.parse::<u16>().map_or(true, |p| p == 0) || rest.contains(['/', ' '])
+    {
+        return Err(bad());
+    }
+    Ok(Some(format!("socks5h://{rest}")))
+}
+
 pub fn load() -> Config {
     load_from(&config_file())
 }
@@ -266,6 +320,31 @@ mod tests {
         assert_eq!(home_in(&env_of(&[("HOME", "/h")])), PathBuf::from("/h"));
         assert_eq!(home_in(&env_of(&[("HOME", "")])), env::temp_dir());
         assert_eq!(home_in(&env_of(&[])), env::temp_dir());
+    }
+
+    #[test]
+    fn proxy_is_validated_and_resolves_names_remotely() {
+        assert_eq!(parse_proxy("  "), Ok(None));
+        for (raw, want) in [
+            ("socks5://127.0.0.1:9050", "socks5h://127.0.0.1:9050"),
+            (" socks5h://host:1080 ", "socks5h://host:1080"),
+            ("socks5://u:p@ss@[::1]:1080", "socks5h://u:p@ss@[::1]:1080"),
+        ] {
+            assert_eq!(parse_proxy(raw), Ok(Some(want.into())), "{raw}");
+        }
+        for raw in [
+            "127.0.0.1:9050",
+            "http://h0st:8080",
+            "socks4://h0st:1080",
+            "socks5://h0st",
+            "socks5://:1080",
+            "socks5://h0st:0",
+            "socks5://h0st:99999",
+            "socks5://h0st:1080/path",
+        ] {
+            let e = parse_proxy(raw).unwrap_err();
+            assert!(!e.contains(raw), "message never echoes the value: {e}");
+        }
     }
 
     #[test]
