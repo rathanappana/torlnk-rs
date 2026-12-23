@@ -83,3 +83,47 @@ async fn open(add: Option<String>) -> Result<(), engine::Error> {
     tui::run(engine, cfg, add).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(args: &[&str]) -> Result<Run<'static>, String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        // Leaked so the borrowed Run can outlive this helper; fine in a test.
+        route(Vec::leak(args))
+    }
+
+    #[test]
+    fn routes() {
+        assert_eq!(r(&[]), Ok(Run::Open(None)));
+        for a in ["-h", "--help", "help"] {
+            assert_eq!(r(&[a]), Ok(Run::Help));
+        }
+        // Help wins over whatever follows it.
+        assert_eq!(r(&["--help", "x"]), Ok(Run::Help));
+        for a in ["-v", "--version"] {
+            assert_eq!(r(&[a]), Ok(Run::Version));
+        }
+        let Ok(Run::Search(rest)) = r(&["search", "dune", "--category", "movies"]) else {
+            panic!("search should route");
+        };
+        assert_eq!(rest, ["dune", "--category", "movies"]);
+        assert_eq!(r(&["search"]), Ok(Run::Search(&[])));
+    }
+
+    #[test]
+    fn rejects_unknown_and_bad_input() {
+        let e = r(&["--daemon"]).unwrap_err();
+        assert!(e.starts_with("unknown argument '--daemon'") && e.contains("usage:"));
+        // Anything after a magnet is not understood either.
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        assert!(r(&[hex, "extra"]).unwrap_err().contains("unknown argument"));
+        assert!(
+            r(&["not-a-magnet"])
+                .unwrap_err()
+                .contains("is not a magnet link")
+        );
+        assert_eq!(r(&[hex]), Ok(Run::Open(Some(hex))));
+    }
+}
