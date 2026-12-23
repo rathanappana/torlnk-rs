@@ -2,6 +2,18 @@ mod config;
 mod engine;
 mod search;
 mod sources;
+mod tui;
+
+const HELP: &str = "torlnk: find and download torrents from your terminal
+
+usage:
+  torlnk                         open the TUI
+  torlnk <magnet|infohash|file>  open the TUI and add it
+  torlnk search <query> [--category games|movies|tv|anime] [--timeout 45s]
+                                 print one JSON document of merged results
+
+state: config.json and engine state follow the Node torlink's folders;
+TORLINK_STATE_DIR moves them all under one folder.";
 
 #[tokio::main]
 async fn main() {
@@ -10,9 +22,37 @@ async fn main() {
         // Exit at once: a source cut off at the deadline may still hold a DNS
         // lookup that would keep the runtime from shutting down.
         Some("search") => std::process::exit(search::run(&args[1..]).await),
-        _ => {
-            let cfg = config::load();
-            println!("torlink: downloads go to {}", cfg.download_dir.display());
+        Some("-h" | "--help" | "help") => println!("{HELP}"),
+        Some("-v" | "--version") => println!("torlnk {}", env!("CARGO_PKG_VERSION")),
+        Some(a) if a.starts_with('-') || args.len() > 1 => {
+            eprintln!("torlnk: unknown argument '{a}'\n\n{HELP}");
+            std::process::exit(1);
         }
+        add => std::process::exit(match open(add.map(String::from)).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("torlnk: {e}");
+                1
+            }
+        }),
     }
+}
+
+async fn open(add: Option<String>) -> Result<(), engine::Error> {
+    if let Some(a) = &add
+        && tui::parse_input(a).is_none()
+    {
+        return Err(format!("'{a}' is not a magnet link, info hash or .torrent file").into());
+    }
+    // Two windows on one engine state would corrupt it; the OS drops the lock if we crash.
+    let dir = config::data_dir().join("rs");
+    std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::File::create(dir.join("lock"))?;
+    if lock.try_lock().is_err() {
+        return Err("torlink is already open in another window".into());
+    }
+    let cfg = config::load();
+    let engine = engine::Engine::start(cfg.download_dir.clone()).await?;
+    tui::run(engine, cfg, add).await?;
+    Ok(())
 }
