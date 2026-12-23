@@ -414,7 +414,8 @@ fn rfc2822_date(s: &str) -> Option<f64> {
 
 const USER_AGENT: &str = "torlink (+https://www.npmjs.com/package/torlnk)";
 const RETRY_STATUS: [u16; 7] = [408, 425, 429, 500, 502, 503, 504];
-const BASE_MS: u64 = 500;
+// Tests drive the retry loop against a local server, so they wait 1 ms, not 500.
+const BASE_MS: u64 = if cfg!(test) { 1 } else { 500 };
 const CAP_MS: u64 = 20_000;
 
 /// A failed request. Status 0 means no HTTP answer at all.
@@ -1250,5 +1251,123 @@ mod tests {
             rows.iter().map(|r| r.source).collect::<Vec<_>>(),
             ["a", "b", "c", "e", "d"]
         );
+    }
+
+    /// Serves one scripted answer per connection on 127.0.0.1 and keeps
+    /// each request's head. Answers left over are never served.
+    fn serve(answers: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/path?q=x", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (log, answers) = (
+            seen.clone(),
+            answers.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        );
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut head = vec![];
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_lowercase());
+                let (status, rest) = answer.split_once('|').unwrap_or((&answer, ""));
+                let (headers, body) = rest.split_once('|').unwrap_or((rest, ""));
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n{headers}\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn get_retries_what_node_retries() {
+        let count =
+            |seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| seen.lock().unwrap().len();
+
+        // A transient status is retried, then the body comes back.
+        let (url, seen) = serve(&["503 Busy", "429 Slow|retry-after: 0\r\n", "200 OK||hello"]);
+        assert_eq!(fetch_text(&url, 2, "X", false).await.unwrap(), "hello");
+        assert_eq!(count(&seen), 3);
+        let head = seen.lock().unwrap()[0].clone();
+        assert!(head.starts_with("get /path?q=x http/1.1\r\n"), "{head}");
+        assert!(head.contains("user-agent: torlink (+https://www.npmjs.com/package/torlnk)\r\n"));
+        assert!(!head.contains("accept: application/json"));
+
+        // Out of retries: the last status, in Node's words.
+        let (url, seen) = serve(&["500 Oops", "502 Bad"]);
+        let e = fetch_text(&url, 1, "X", false).await.unwrap_err();
+        assert_eq!((e.status, count(&seen)), (502, 2));
+        assert_eq!(
+            e.message,
+            format!("Request to {url} failed after 1 retries (HTTP 502).")
+        );
+
+        // A 503 from an anti-bot wall is not retried.
+        let (url, seen) = serve(&["503 No|Server: CloudFlare\r\n"]);
+        let e = fetch_text(&url, 5, "X", false).await.unwrap_err();
+        assert_eq!((e.status, count(&seen)), (503, 1));
+        assert_eq!(
+            e.message,
+            format!("Request to {url} blocked by cloudflare (HTTP 503).")
+        );
+        let (url, _) = serve(&["503 No|server: ddos-guard\r\n"]);
+        assert!(
+            fetch_text(&url, 5, "X", false)
+                .await
+                .unwrap_err()
+                .message
+                .contains("blocked by ddos-guard")
+        );
+
+        // A Retry-After past the cap is not waited out.
+        let (url, seen) = serve(&["429 Slow|Retry-After: 21\r\n"]);
+        let e = fetch_text(&url, 5, "X", false).await.unwrap_err();
+        assert_eq!((e.status, count(&seen)), (429, 1));
+        assert_eq!(
+            e.message,
+            format!("Request to {url} was told to retry in 21s (HTTP 429).")
+        );
+
+        // Other statuses, 4xx included, come straight back to the caller.
+        let (url, seen) = serve(&["404 Gone"]);
+        let e = fetch_text(&url, 5, "Nyaa", false).await.unwrap_err();
+        assert_eq!(
+            (e.status, e.message.as_str(), count(&seen)),
+            (404, "Nyaa returned 404", 1)
+        );
+
+        // JSON: the Accept header when asked, and bad JSON is an error.
+        let (url, seen) = serve(&["200 OK||{\"a\":[1]}", "200 OK||<html>"]);
+        assert_eq!(
+            fetch_json(&url, 0, "B", true).await.unwrap(),
+            serde_json::json!({"a": [1]})
+        );
+        assert!(seen.lock().unwrap()[0].contains("accept: application/json\r\n"));
+        let e = fetch_json(&url, 0, "B", false).await.unwrap_err();
+        assert_eq!(e.status, 0);
+        assert!(
+            e.message.starts_with("B answered with bad JSON: "),
+            "{}",
+            e.message
+        );
+
+        // No server at all: retried, then status 0.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let e = fetch_text(&format!("http://127.0.0.1:{port}/"), 2, "X", false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 0);
     }
 }
