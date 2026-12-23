@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to torlink-rs. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0]
+
+First release of the Rust port of torlink.
+
+### Added
+
+- Search across FitGirl, YTS, The Pirate Bay, EZTV, Nyaa, SubsPlease and
+  BitTorrented, with results streaming in per source.
+- `torlnk search` prints one JSON document of merged results.
+- A terminal UI to download, seed, pause, resume and cancel torrents.
+- `torlnk <magnet|infohash|file>` opens the UI with that torrent added.
+- `torlnk update` installs the latest release, verified by sha256. A notice
+  appears once a day when a newer release is out.
+- Shares `config.json` with the Node torlink.

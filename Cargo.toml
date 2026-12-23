@@ -6,6 +6,13 @@ license = "MIT"
 description = "Terminal torrent finder and downloader (Rust port of torlink)"
 # The public repo. `torlnk update` and the update notice read it; the OWNER placeholder keeps both off.
 repository = "https://github.com/OWNER/torlink-rs"
+readme = "README.md"
+keywords = ["torrent", "bittorrent", "tui", "magnet", "downloader"]
+categories = ["command-line-utilities"]
+# let-chains, as_chunks and File::try_lock need 1.89.
+rust-version = "1.89"
+# Only what a build needs goes to crates.io.
+include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [[bin]]
 name = "torlnk"

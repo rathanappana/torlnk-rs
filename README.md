@@ -9,9 +9,45 @@ pick downloads straight to your computer and then keeps seeding.
 
 ## Install
 
+Pick one. All of them give you the same `torlnk` command.
+
+**Arch Linux (AUR)**
+
 ```sh
-cargo install --path .
-torlnk
+yay -S torlink-rs        # builds from source
+yay -S torlink-rs-bin    # or the prebuilt binary
+```
+
+Pacman owns these installs, so update them through your AUR helper, not
+`torlnk update`.
+
+**Prebuilt binary** (Linux, macOS or Windows, nothing else needed)
+
+1. Open the latest release on the
+   [Releases page](https://github.com/OWNER/torlink-rs/releases/latest).
+2. Download the `torlnk-…` file for your system:
+
+   | System | File |
+   | --- | --- |
+   | Linux, Intel/AMD | `torlnk-x86_64-unknown-linux-gnu` |
+   | Linux, ARM | `torlnk-aarch64-unknown-linux-gnu` |
+   | macOS, Apple silicon | `torlnk-aarch64-apple-darwin` |
+   | macOS, Intel | `torlnk-x86_64-apple-darwin` |
+   | Windows | `torlnk-x86_64-pc-windows-msvc.exe` |
+
+3. On Linux or macOS, make it runnable and put it on your PATH:
+
+   ```sh
+   chmod +x torlnk-*
+   mv torlnk-* ~/.local/bin/torlnk
+   ```
+
+`torlnk update` keeps this kind of install up to date.
+
+**With Rust** (1.89 or newer)
+
+```sh
+cargo install --git https://github.com/OWNER/torlink-rs --locked
 ```
 
 ## Update
