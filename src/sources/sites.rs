@@ -305,26 +305,29 @@ fn tag<'a>(item: &'a str, name: &str) -> &'a str {
     inner.strip_suffix("]]>").unwrap_or(inner).trim()
 }
 
-/// The few entities WordPress and Nyaa put in titles.
+/// The few entities WordPress and Nyaa put in titles. Each group is one pass,
+/// as one JS regex replace is: "&amp;#038;" becomes "&#038;", not "&".
 fn unescape_entities(s: &str) -> String {
+    let groups: [(&[&str], &str); 6] = [
+        (&["&#038;", "&#38;", "&amp;"], "&"),
+        (&["&#8211;", "&#8212;"], "-"),
+        (&["&#8217;", "&#039;", "&#39;", "&apos;"], "'"),
+        (&["&#8220;", "&#8221;", "&quot;"], "\""),
+        (&["&lt;"], "<"),
+        (&["&gt;"], ">"),
+    ];
     let mut s = s.to_string();
-    for (from, to) in [
-        ("&#038;", "&"),
-        ("&#38;", "&"),
-        ("&amp;", "&"),
-        ("&#8211;", "-"),
-        ("&#8212;", "-"),
-        ("&#8217;", "'"),
-        ("&#039;", "'"),
-        ("&#39;", "'"),
-        ("&apos;", "'"),
-        ("&#8220;", "\""),
-        ("&#8221;", "\""),
-        ("&quot;", "\""),
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-    ] {
-        s = s.replace(from, to);
+    for (from, to) in groups {
+        let (mut out, mut rest) = (String::with_capacity(s.len()), s.as_str());
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            rest = &rest[i..];
+            let f = from.iter().find(|f| rest.starts_with(**f));
+            out.push_str(f.map_or("&", |_| to));
+            rest = &rest[f.map_or(1, |f| f.len())..];
+        }
+        out.push_str(rest);
+        s = out;
     }
     s
 }
@@ -696,6 +699,15 @@ mod tests {
             unescape_entities("a &amp; b &#8211; c&#8217;s"),
             "a & b - c's"
         );
+        // One pass per group, like JS: a decoded "&" is not decoded again,
+        // but a later group still sees it.
+        assert_eq!(unescape_entities("&amp;#038; &#038;amp;"), "&#038; &amp;");
+        assert_eq!(unescape_entities("&amp;lt;&amp;#8217;"), "<'");
+        assert_eq!(
+            unescape_entities("&#039;&#39;&apos;&quot;&#8220;&#8221;&gt;&#8212;"),
+            "'''\"\"\">-"
+        );
+        assert_eq!(unescape_entities("é & &am &"), "é & &am &");
 
         let xml = r#"<rss><channel><item><title>Game &#8211; Deluxe</title><pubDate>Tue, 30 Jun 2026 00:00:00 +0000</pubDate><a href="magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U&amp;dn=x">magnet</a></item><item><title>News</title><pubDate>not a date</pubDate></item><item><title>Bad date</title><pubDate>not a date</pubDate><a href="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">m</a></item></channel></rss>"#;
         let rows = rss_parse(xml, "fitgirl");
