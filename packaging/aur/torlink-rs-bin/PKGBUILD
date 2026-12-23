@@ -1,0 +1,25 @@
+# Maintainer: Your Name <you at example dot com>
+pkgname=torlink-rs-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Terminal torrent finder and downloader (Rust port of torlink, prebuilt binary)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/OWNER/torlink-rs'
+license=('MIT')
+depends=('glibc' 'libgcc')
+provides=("torlink-rs=$pkgver")
+conflicts=('torlink' 'torlink-rs')
+# The release binary is already stripped: a -debug package would be empty.
+options=('!debug')
+source=("LICENSE-$pkgver::https://raw.githubusercontent.com/OWNER/torlink-rs/v$pkgver/LICENSE")
+source_x86_64=("torlnk-$pkgver-x86_64::$url/releases/download/v$pkgver/torlnk-x86_64-unknown-linux-gnu")
+source_aarch64=("torlnk-$pkgver-aarch64::$url/releases/download/v$pkgver/torlnk-aarch64-unknown-linux-gnu")
+# The release binaries do not exist until v$pkgver is released: run updpkgsums then.
+sha256sums=('3ba502079f27bf979b7d105f7d833e4cbc5e33500742fff8681f8c4b732c619a')
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 "torlnk-$pkgver-$CARCH" "$pkgdir/usr/bin/torlnk"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
