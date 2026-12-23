@@ -48,8 +48,14 @@ async fn open(add: Option<String>) -> Result<(), engine::Error> {
     let dir = config::data_dir().join("rs");
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::File::create(dir.join("lock"))?;
-    if lock.try_lock().is_err() {
-        return Err("torlink is already open in another window".into());
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err("torlink is already open in another window".into());
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("could not lock {}: {e}", dir.display()).into());
+        }
     }
     let cfg = config::load();
     let engine = engine::Engine::start(cfg.download_dir.clone()).await?;

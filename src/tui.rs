@@ -122,13 +122,16 @@ struct App {
     notice: String,
     notices: (mpsc::UnboundedSender<Note>, mpsc::UnboundedReceiver<Note>),
     quit: bool,
+    /// Set by the folder prompt; the loop restarts the engine there, so no action can reach a stopped one.
+    restart_to: Option<PathBuf>,
+    /// The folder the running engine was started with.
+    engine_dir: PathBuf,
 }
 
 /// What a background task reports back to the loop.
 enum Note {
     Text(String),
     Added(String),
-    Engine(Arc<Engine>),
 }
 
 pub async fn run(engine: Engine, cfg: Config, add: Option<String>) -> std::io::Result<()> {
@@ -153,7 +156,10 @@ pub async fn run(engine: Engine, cfg: Config, add: Option<String>) -> std::io::R
         notice: String::new(),
         notices: mpsc::unbounded_channel(),
         quit: false,
+        restart_to: None,
+        engine_dir: PathBuf::new(),
     };
+    app.engine_dir = app.cfg.download_dir.clone();
     if let Some(a) = add {
         app.add(vec![a], None);
         app.section = 5;
@@ -182,6 +188,32 @@ impl App {
             {
                 self.key(k);
             }
+            if let Some(dir) = self.restart_to.take() {
+                self.notice = "Moving the default folder…".into();
+                term.draw(|f| self.draw(f))?;
+                self.engine.stop().await;
+                self.engine = match Engine::start(dir.clone()).await {
+                    Ok(e) => {
+                        self.notice = format!("Downloads now go to {}", dir.display());
+                        Arc::new(e)
+                    }
+                    // The old folder worked a moment ago; go back to it rather than run engineless.
+                    Err(e) => {
+                        self.notice = format!("✗ could not use {}: {e}", dir.display());
+                        Arc::new(
+                            Engine::start(self.engine_dir.clone())
+                                .await
+                                .map_err(std::io::Error::other)?,
+                        )
+                    }
+                };
+                if self.notice.starts_with('✗') {
+                    self.cfg.download_dir = self.engine_dir.clone();
+                    let _ = config::save(&self.cfg);
+                } else {
+                    self.engine_dir = dir;
+                }
+            }
         }
         Ok(())
     }
@@ -189,11 +221,19 @@ impl App {
     fn tick(&mut self) {
         self.items = self.engine.items();
         self.history = self.engine.history();
+        self.answers_in();
+        // Rows come and go under the cursor; keep it on a real row.
+        let len = self.len();
+        self.list.select(Some(
+            self.list.selected().unwrap_or(0).min(len.saturating_sub(1)),
+        ));
+    }
+
+    fn answers_in(&mut self) {
         while let Ok(n) = self.notices.1.try_recv() {
             match n {
                 Note::Text(t) => self.notice = t,
                 Note::Added(name) => self.pending.retain(|p| *p != name),
-                Note::Engine(e) => self.engine = e,
             }
         }
         let Some(rx) = self.answers.as_mut() else {
@@ -215,8 +255,16 @@ impl App {
             changed = true;
         }
         if changed {
+            let at = self
+                .list
+                .selected()
+                .and_then(|i| self.visible_results().get(i).map(|r| r.info_hash.clone()));
             self.results = sources::dedupe(std::mem::take(&mut self.results));
             sources::default_order(&mut self.results);
+            if let Some(h) = at {
+                let i = self.visible_results().iter().position(|r| r.info_hash == h);
+                self.list.select(i.or(Some(0)));
+            }
         }
         if self.status.iter().all(|(_, s)| s.is_some()) {
             self.answers = None;
@@ -335,7 +383,8 @@ impl App {
                 .map(|r| vec![r.magnet.clone()])
                 .unwrap_or_default()
         } else {
-            v.iter()
+            self.results
+                .iter()
                 .filter(|r| self.marked.contains(&r.info_hash))
                 .map(|r| r.magnet.clone())
                 .collect()
@@ -512,14 +561,17 @@ impl App {
                     }),
                     // An unfinished download's partial files go with it; a seed's files stay.
                     (KeyCode::Char('c'), Row::Live(i)) => self.spawn(async move {
-                        let partial = !done(&i);
+                        // Delete only bytes this download was still fetching: never while
+                        // files are being checked, after a failure, or once every byte is in.
+                        let partial = matches!(i.state, State::Downloading | State::Paused)
+                            && i.done_bytes < i.total_bytes;
                         engine.remove(i.id, partial).await?;
                         Ok(format!(
                             "{} {}",
                             if partial {
                                 "Cancelled"
                             } else {
-                                "Stopped seeding"
+                                "Removed (files kept)"
                             },
                             i.name
                         ))
@@ -551,28 +603,18 @@ impl App {
                 if dir == self.cfg.download_dir {
                     return;
                 }
-                self.cfg.download_dir = dir.clone();
-                if let Err(e) = config::save(&self.cfg) {
+                let cfg = Config {
+                    download_dir: dir.clone(),
+                    ..self.cfg.clone()
+                };
+                if let Err(e) = config::save(&cfg) {
                     self.notice = format!("✗ could not save config.json: {e}");
                     return;
                 }
-                // librqbit fixes its default folder at start, so restart the session;
-                // torrents already added keep their own folders.
-                let (old, tx) = (self.engine.clone(), self.notices.0.clone());
-                self.notice = format!("Downloads now go to {}", dir.display());
-                tokio::spawn(async move {
-                    old.stop().await;
-                    match Engine::start(dir).await {
-                        Ok(e) => {
-                            let _ = tx.send(Note::Engine(Arc::new(e)));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Note::Text(format!(
-                                "✗ engine restart failed: {e}; restart torlnk"
-                            )));
-                        }
-                    }
-                });
+                self.cfg = cfg;
+                // librqbit fixes its default folder at start, so the loop restarts the
+                // session; torrents already added keep their own folders.
+                self.restart_to = Some(dir);
             }
             _ => {}
         }
@@ -923,6 +965,7 @@ fn clip(s: &str, w: usize) -> String {
 }
 
 fn bar(pct: u64, w: u64) -> String {
+    let pct = pct.min(100);
     let full = (pct * w / 100) as usize;
     format!("{}{}", "█".repeat(full), "░".repeat(w as usize - full))
 }
