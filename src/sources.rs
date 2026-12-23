@@ -412,7 +412,14 @@ fn rfc2822_date(s: &str) -> Option<f64> {
 
 // ---------------------------------------------------------------- http
 
-const USER_AGENT: &str = "torlink (+https://www.npmjs.com/package/torlnk)";
+// Names this build and where it lives, from Cargo.toml, so site operators can find us.
+const USER_AGENT: &str = concat!(
+    "torlink/",
+    env!("CARGO_PKG_VERSION"),
+    " (+",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
 const RETRY_STATUS: [u16; 7] = [408, 425, 429, 500, 502, 503, 504];
 // Tests drive the retry loop against a local server, so they wait 1 ms, not 500.
 const BASE_MS: u64 = if cfg!(test) { 1 } else { 500 };
