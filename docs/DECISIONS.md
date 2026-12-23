@@ -147,3 +147,26 @@ publish.
   - the rename-aside swap in `torlnk update`
 - To bring it back, restore those from history, then fix the failing
   tests on a real Windows machine first.
+
+## D10. SOCKS5 proxy that fails closed
+
+- **Chosen:** one setting, `"proxy"` in config.json or `TORLNK_PROXY`,
+  taking `socks5://[user:password@]host:port`.
+- **Rule:** with a proxy set, nothing may leave the machine except
+  through it. So:
+  - searches, `.torrent` downloads, HTTP trackers, peers and the update
+    check use the proxy
+  - `socks5://` is treated as `socks5h://`, so the proxy resolves names
+  - DHT and the listener are off, because librqbit cannot proxy them
+  - UDP trackers are removed: from magnets, from `.torrent` files
+    (`udp://` becomes `xdp://` outside the info dictionary, so the info
+    hash is unchanged), and from session state saved before the proxy
+    was set
+  - a value that does not parse ends the program with exit code 2
+- **Cost:** peers come only from HTTP trackers. torlnk adds its public
+  HTTP trackers to every proxied torrent to make up for part of that.
+- **Not done:** SOCKS5 UDP ASSOCIATE (would bring DHT back; librqbit
+  has no support), HTTP proxies, and per-torrent proxy choice.
+- **Checked:** in a container with no route to the internet except the
+  proxy, the live download test passes, and the proxy log shows tracker
+  host names arriving unresolved.

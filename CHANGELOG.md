@@ -17,6 +17,10 @@ First release of the Rust port of torlink.
 - `torlnk search` prints one JSON document of merged results.
 - A terminal UI to download, seed, pause, resume and cancel torrents.
 - `torlnk <magnet|infohash|file>` opens the UI with that torrent added.
+- A SOCKS5 proxy setting (`"proxy"` in config.json, or `TORLNK_PROXY`)
+  that carries every connection. DHT, UDP trackers and incoming
+  connections are off while it is set, and a bad setting stops torlnk
+  instead of connecting directly.
 - `torlnk update` installs the latest release, verified by sha256. A notice
   appears once a day when a newer release is out.
 - Keeps its own `torlnk` folders, so it installs beside the Node torlink.

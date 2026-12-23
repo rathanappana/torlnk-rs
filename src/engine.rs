@@ -6,9 +6,10 @@
 
 use crate::config;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig, generate_azereus_style,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
+    generate_azereus_style,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -69,6 +70,8 @@ pub struct Engine {
     incomplete: Mutex<HashSet<String>>,
     history_file: PathBuf,
     default_dir: PathBuf,
+    /// A SOCKS5 proxy is in use; see `opts`.
+    proxied: bool,
 }
 
 fn now_ms() -> u64 {
@@ -80,12 +83,22 @@ fn now_ms() -> u64 {
 impl Engine {
     /// Start the session in `download_dir`, restoring every torrent from the last run.
     pub async fn start(download_dir: PathBuf) -> Result<Self, Error> {
-        Self::start_in(download_dir, config::data_dir()).await
+        Self::start_in(download_dir, config::data_dir(), config::proxy()).await
     }
 
-    async fn start_in(download_dir: PathBuf, state: PathBuf) -> Result<Self, Error> {
+    async fn start_in(
+        download_dir: PathBuf,
+        state: PathBuf,
+        proxy: Option<String>,
+    ) -> Result<Self, Error> {
         std::fs::create_dir_all(&download_dir)?;
-        let session = match Session::new_with_opts(download_dir.clone(), opts(&state)).await {
+        let proxy = proxy.as_deref();
+        if proxy.is_some() {
+            // Torrents saved while there was no proxy still carry UDP trackers.
+            scrub_session(&state.join("session"))?;
+        }
+        let session = match Session::new_with_opts(download_dir.clone(), opts(&state, proxy)).await
+        {
             Ok(s) => s,
             // One bad entry in librqbit's session.json fails the whole start. Set the folder
             // aside and start empty, rather than locking the user out; put it back if that
@@ -96,7 +109,7 @@ impl Engine {
                 if std::fs::rename(&live, &bad).is_err() {
                     return Err(e.into());
                 }
-                match Session::new_with_opts(download_dir.clone(), opts(&state)).await {
+                match Session::new_with_opts(download_dir.clone(), opts(&state, proxy)).await {
                     Ok(s) => {
                         // Printed before the TUI takes the screen, so it is in the scrollback.
                         eprintln!(
@@ -124,6 +137,7 @@ impl Engine {
             incomplete: Mutex::default(),
             history_file,
             default_dir: download_dir,
+            proxied: proxy.is_some(),
         })
     }
 
@@ -135,10 +149,36 @@ impl Engine {
         dir: Option<&Path>,
         trackers: &[String],
     ) -> Result<String, Error> {
-        let add = if source.starts_with("magnet:")
-            || source.starts_with("http://")
-            || source.starts_with("https://")
-        {
+        let web = source.starts_with("http://") || source.starts_with("https://");
+        let mut trackers: Vec<String> = trackers.to_vec();
+        if self.proxied {
+            // Nothing may reach a UDP tracker. With DHT off too, the public HTTP
+            // trackers are what is left to find peers with, so every torrent gets them.
+            trackers.extend(crate::sources::TRACKERS.iter().map(|t| t.to_string()));
+            trackers.retain(|t| !is_udp(t));
+        }
+        let add = if source.starts_with("magnet:") {
+            // librqbit takes a magnet's trackers from the link only, so ours go into it.
+            let mut magnet = if self.proxied {
+                magnet_without_udp(source)
+            } else {
+                source.to_owned()
+            };
+            for t in &trackers {
+                magnet.push_str(&format!("&tr={}", crate::sources::euri(t)));
+            }
+            AddTorrent::from_url(magnet)
+        } else if self.proxied {
+            // Fetched here, not by librqbit, so the file can be cleaned before it is used.
+            let bytes = if web {
+                crate::sources::fetch_bytes(source)
+                    .await
+                    .map_err(|e| e.message)?
+            } else {
+                std::fs::read(source)?
+            };
+            AddTorrent::from_bytes(without_udp_trackers(&bytes)?)
+        } else if web {
             AddTorrent::from_url(source)
         } else {
             AddTorrent::from_local_filename(source)?
@@ -160,7 +200,7 @@ impl Engine {
             // per-torrent subfolder the default folder gets; librqbit only knows the
             // name after metadata. Add a list_only pre-pass if that bothers anyone.
             output_folder,
-            trackers: (!trackers.is_empty()).then(|| trackers.to_vec()),
+            trackers: (!trackers.is_empty()).then_some(trackers),
             ..Default::default()
         };
         let res = tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
@@ -278,16 +318,94 @@ impl Engine {
     }
 }
 
-fn opts(state: &Path) -> SessionOptions {
+fn is_udp(tracker: &str) -> bool {
+    tracker.trim_start().to_ascii_lowercase().starts_with("udp")
+}
+
+/// A magnet link without its UDP trackers.
+fn magnet_without_udp(magnet: &str) -> String {
+    magnet
+        .split('&')
+        .filter(|p| !p.to_ascii_lowercase().starts_with("tr=udp"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// A .torrent file whose UDP trackers can no longer be contacted.
+///
+/// `udp://` becomes `xdp://` everywhere outside the info dictionary. The length
+/// is the same, so the file stays valid, and the info hash does not change.
+/// librqbit drops trackers whose scheme it does not know.
+// ponytail: byte patch instead of a bencode round trip; swap for a real
+// re-encode if librqbit ever exposes one.
+fn without_udp_trackers(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let info = librqbit::torrent_from_bytes(bytes)
+        .map_err(|e| format!("not a valid .torrent file: {e}"))?
+        .info
+        .raw_bytes;
+    let start = info.as_ref().as_ptr() as usize - bytes.as_ptr() as usize;
+    let end = start + info.as_ref().len();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i + 6 <= out.len() {
+        if (i + 6 <= start || i >= end) && out[i..i + 6].eq_ignore_ascii_case(b"udp://") {
+            out[i] = b'x';
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Remove UDP trackers from everything librqbit saved, before it loads them.
+fn scrub_session(dir: &Path) -> Result<(), Error> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for path in entries.filter_map(|e| Some(e.ok()?.path())) {
+        if path.extension().is_some_and(|x| x == "torrent") {
+            let bytes = std::fs::read(&path)?;
+            let clean = without_udp_trackers(&bytes)?;
+            if clean != bytes {
+                std::fs::write(&path, clean)?;
+            }
+        }
+    }
+    let file = dir.join("session.json");
+    let Ok(text) = std::fs::read(&file) else {
+        return Ok(());
+    };
+    // A torn file is left for the start-up recovery below to set aside.
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&text) else {
+        return Ok(());
+    };
+    if let Some(torrents) = v["torrents"].as_object_mut() {
+        for t in torrents.values_mut() {
+            if let Some(list) = t["trackers"].as_array_mut() {
+                list.retain(|u| !u.as_str().is_some_and(is_udp));
+            }
+        }
+    }
+    Ok(config::write_json_atomic(&file, &v)?)
+}
+
+fn opts(state: &Path, proxy: Option<&str>) -> SessionOptions {
     let v = |s: &str| s.parse::<u8>().unwrap_or(0).min(63);
+    // With a proxy, everything that cannot go through it is off, because it
+    // would show the real address: DHT and UDP trackers (UDP), and listening
+    // for incoming peers. Peers and HTTP trackers go through the proxy.
+    let direct = proxy.is_none();
     SessionOptions {
+        connect: proxy.map(|p| ConnectionOptions {
+            proxy_url: Some(p.to_owned()),
+            ..Default::default()
+        }),
         persistence: Some(SessionPersistenceConfig::Json {
             folder: Some(state.join("session")),
         }),
         fastresume: true,
         // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
         // the rest of our state so TORLNK_STATE_DIR and uninstalling cover it.
-        dht: Some(DhtSessionConfig {
+        dht: direct.then(|| DhtSessionConfig {
             persistence: Some(DhtPersistenceConfig {
                 config_filename: Some(state.join("dht.json")),
                 ..Default::default()
@@ -295,7 +413,7 @@ fn opts(state: &Path) -> SessionOptions {
             ..Default::default()
         }),
         // librqbit's default listener is TCP only; uTP reaches far more peers.
-        listen: Some(ListenerOptions {
+        listen: direct.then(|| ListenerOptions {
             mode: ListenerMode::TcpAndUtp,
             ..Default::default()
         }),
@@ -473,7 +591,7 @@ mod tests {
         let saved = vec![hist("a"), hist("b"), hist("c")];
         config::write_json_atomic(&file, &serde_json::to_value(&saved).unwrap()).unwrap();
 
-        let e = Engine::start_in(root.join("dl"), state.clone())
+        let e = Engine::start_in(root.join("dl"), state.clone(), None)
             .await
             .unwrap();
         let aside: Vec<_> = std::fs::read_dir(&state)
@@ -500,6 +618,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A minimal .torrent: two UDP trackers, one HTTP, and "udp://" inside the info dict.
+    fn torrent_with_udp() -> Vec<u8> {
+        let mut t = b"d8:announce17:UDP://t.example:1\
+            13:announce-listll17:udp://t.example:1el20:http://h.example/annee\
+            4:infod6:lengthi1e4:name10:udp://name12:piece lengthi16384e6:pieces20:"
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace() || *b == b' ')
+            .collect::<Vec<u8>>();
+        t.extend([7u8; 20]);
+        t.extend(b"ee");
+        t
+    }
+
+    fn tracker_urls(bytes: &[u8]) -> Vec<String> {
+        let t = librqbit::torrent_from_bytes(bytes).unwrap();
+        t.iter_announce()
+            .map(|u| String::from_utf8_lossy(u.as_ref()).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn proxy_mode_strips_udp_trackers_and_keeps_the_info_hash() {
+        let before = torrent_with_udp();
+        let after = without_udp_trackers(&before).unwrap();
+        let hash = |b: &[u8]| librqbit::torrent_from_bytes(b).unwrap().info_hash;
+        assert_eq!(hash(&before), hash(&after), "info dict untouched");
+        assert!(
+            after.windows(14).any(|w| w == b"10:udp://name1"),
+            "the name inside the info dict keeps its text"
+        );
+        let urls = tracker_urls(&after);
+        assert!(urls.iter().any(|u| u == "http://h.example/ann"), "{urls:?}");
+        assert!(urls.iter().all(|u| !is_udp(u)), "{urls:?}");
+        assert!(without_udp_trackers(b"junk").is_err());
+
+        assert_eq!(
+            magnet_without_udp(
+                "magnet:?xt=urn:btih:aa&tr=udp%3A%2F%2Fa%3A1&tr=http%3A%2F%2Fb&TR=UDP://c:2&dn=x"
+            ),
+            "magnet:?xt=urn:btih:aa&tr=http%3A%2F%2Fb&dn=x"
+        );
+    }
+
+    #[test]
+    fn proxy_mode_turns_off_everything_that_bypasses_the_proxy() {
+        let o = opts(Path::new("/s"), Some("socks5h://127.0.0.1:9050"));
+        assert!(o.dht.is_none(), "DHT is UDP and would go direct");
+        assert!(o.listen.is_none(), "no incoming peers on the real address");
+        assert!(o.disable_local_service_discovery);
+        assert_eq!(
+            o.connect.unwrap().proxy_url.as_deref(),
+            Some("socks5h://127.0.0.1:9050")
+        );
+        let o = opts(Path::new("/s"), None);
+        assert!(o.dht.is_some() && o.listen.is_some() && o.connect.is_none());
+    }
+
+    /// Offline: torrents saved without a proxy are cleaned before a proxied start.
+    #[tokio::test]
+    async fn proxied_start_scrubs_saved_udp_trackers() {
+        let root = std::env::temp_dir().join(format!("torlnk-engine-px-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("state/session");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("aa.torrent"), torrent_with_udp()).unwrap();
+        std::fs::write(
+            session.join("session.json"),
+            r#"{"torrents":{"0":{"trackers":["udp://a:1","https://b/ann"],"keep":1}}}"#,
+        )
+        .unwrap();
+        scrub_session(&session).unwrap();
+        assert!(
+            tracker_urls(&std::fs::read(session.join("aa.torrent")).unwrap())
+                .iter()
+                .all(|u| !is_udp(u))
+        );
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(session.join("session.json")).unwrap()).unwrap();
+        assert_eq!(
+            v["torrents"]["0"],
+            serde_json::json!({"trackers":["https://b/ann"],"keep":1})
+        );
+        std::fs::remove_dir_all(&session).unwrap();
+
+        // Nothing listens on port 1: the engine starts without touching the proxy.
+        let e = Engine::start_in(
+            root.join("dl"),
+            root.join("state"),
+            Some("socks5h://127.0.0.1:1".into()),
+        )
+        .await
+        .unwrap();
+        assert!(e.proxied && e.items().is_empty());
+        e.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Offline: seed a local file, then remove it asking for its files to go.
     /// The seed and its history row go; the finished file stays.
     #[tokio::test]
@@ -509,7 +725,7 @@ mod tests {
         let data = root.join("share").join("album");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("track.txt"), vec![7u8; 100_000]).unwrap();
-        let e = Engine::start_in(root.join("dl"), root.join("state"))
+        let e = Engine::start_in(root.join("dl"), root.join("state"), None)
             .await
             .unwrap();
 
@@ -555,7 +771,9 @@ mod tests {
     #[ignore]
     async fn live_download() {
         let root = std::env::temp_dir().join(format!("torlnk-engine-{}", std::process::id()));
-        let engine = Engine::start_in(root.join("dl"), root.join("state"))
+        // TORLNK_TEST_PROXY=socks5h://host:port runs the same download through a proxy.
+        let proxy = std::env::var("TORLNK_TEST_PROXY").ok();
+        let engine = Engine::start_in(root.join("dl"), root.join("state"), proxy)
             .await
             .unwrap();
         let magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=wss%3A%2F%2Ftracker.webtorrent.dev";
