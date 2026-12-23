@@ -8,7 +8,7 @@ use crate::config;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
     ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
+    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig, generate_azereus_style,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -273,6 +273,7 @@ impl Engine {
 }
 
 fn opts(state: &Path) -> SessionOptions {
+    let v = |s: &str| s.parse::<u8>().unwrap_or(0).min(63);
     SessionOptions {
         persistence: Some(SessionPersistenceConfig::Json {
             folder: Some(state.join("session")),
@@ -293,6 +294,17 @@ fn opts(state: &Path) -> SessionOptions {
             ..Default::default()
         }),
         disable_local_service_discovery: true,
+        // Announce as torlink, not rqbit: -TK0100- style peer id and a matching user agent.
+        peer_id: Some(generate_azereus_style(
+            *b"TK",
+            (
+                v(env!("CARGO_PKG_VERSION_MAJOR")),
+                v(env!("CARGO_PKG_VERSION_MINOR")),
+                v(env!("CARGO_PKG_VERSION_PATCH")),
+                0,
+            ),
+        )),
+        client_name_and_version: Some(format!("torlink/{}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     }
 }
