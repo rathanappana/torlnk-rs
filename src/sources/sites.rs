@@ -43,16 +43,19 @@ fn list(v: Option<&Value>) -> impl Iterator<Item = &Value> {
 
 const YTS_HOSTS: [&str; 3] = ["yts.mx", "yts.am", "yts.rs"];
 
-pub async fn yts(q: &str) -> Found {
+fn yts_url(host: &str, q: &str) -> String {
     let params = if q.is_empty() {
         query(&[("limit", "50"), ("sort_by", "date_added")])
     } else {
         query(&[("limit", "50"), ("query_term", q)])
     };
+    format!("https://{host}/api/v2/list_movies.json?{params}")
+}
+
+pub async fn yts(q: &str) -> Found {
     let mut last = None;
     for host in YTS_HOSTS {
-        let url = format!("https://{host}/api/v2/list_movies.json?{params}");
-        match fetch_json(&url, 1, "YTS", false).await {
+        match fetch_json(&yts_url(host, q), 1, "YTS", false).await {
             Ok(v) => return Ok(yts_parse(&v)),
             Err(e) => last = Some(e),
         }
@@ -107,7 +110,7 @@ pub async fn tpb(q: &str, source: &'static str, cats: &[u32], top: u32) -> Found
         let v = get(format!("{APIBAY}/precompiled/data_top100_{top}.json")).await?;
         return Ok(tpb_parse(&v, source, None));
     }
-    let url = format!("{APIBAY}/q.php?q={}", euri(q));
+    let url = tpb_url(q);
     let mut v = get(url.clone()).await?;
     // apibay sometimes answers a lone "no results" row for a query that has
     // results; asking again across all categories gets them.
@@ -115,6 +118,10 @@ pub async fn tpb(q: &str, source: &'static str, cats: &[u32], top: u32) -> Found
         v = get(format!("{url}&cat=0")).await?;
     }
     Ok(tpb_parse(&v, source, Some(cats)))
+}
+
+fn tpb_url(q: &str) -> String {
+    format!("{APIBAY}/q.php?q={}", euri(q))
 }
 
 fn tpb_sentinel(v: &Value) -> bool {
@@ -154,10 +161,13 @@ const EZTV_INDEX_TTL: Duration = Duration::from_secs(5 * 60);
 // pages, then against the full catalogue of the first shows that matched.
 static EZTV_RECENT: Mutex<Option<(Instant, Vec<Value>)>> = Mutex::new(None);
 
+fn eztv_url(params: &str) -> String {
+    format!("{EZTV}?limit=100&{params}")
+}
+
 /// One page of the API; `params` follows `limit=100&`.
 async fn eztv_page(params: String, retries: u32) -> Result<Vec<Value>, HttpError> {
-    let url = format!("{EZTV}?limit=100&{params}");
-    let v = fetch_json(&url, retries, "EZTV", false).await?;
+    let v = fetch_json(&eztv_url(&params), retries, "EZTV", false).await?;
     Ok(list(v.get("torrents")).cloned().collect())
 }
 
@@ -284,12 +294,15 @@ fn eztv_rows(rows: &[Value]) -> Vec<TorrentResult> {
 
 // ---------------------------------------------------------------- Nyaa
 
+fn nyaa_url(q: &str) -> String {
+    let params = query(&[("page", "rss"), ("q", q), ("c", "0_0"), ("f", "0")]);
+    format!("https://nyaa.si/?{params}")
+}
+
 pub async fn nyaa(q: &str) -> Found {
-    let url = format!(
-        "https://nyaa.si/?{}",
-        query(&[("page", "rss"), ("q", q), ("c", "0_0"), ("f", "0")])
-    );
-    Ok(nyaa_parse(&fetch_text(&url, 5, "Nyaa", false).await?))
+    Ok(nyaa_parse(
+        &fetch_text(&nyaa_url(q), 5, "Nyaa", false).await?,
+    ))
 }
 
 /// The text between the first `open` and the `close` after it.
@@ -354,16 +367,18 @@ fn nyaa_parse(xml: &str) -> Vec<TorrentResult> {
 
 // ---------------------------------------------------------------- SubsPlease
 
-pub async fn subsplease(q: &str) -> Found {
+fn subsplease_url(q: &str) -> String {
     let params = if q.is_empty() {
         query(&[("tz", "UTC"), ("f", "latest")])
     } else {
         query(&[("tz", "UTC"), ("f", "search"), ("s", q)])
     };
-    let url = format!("https://subsplease.org/api/?{params}");
-    Ok(subsplease_parse(
-        &fetch_json(&url, 5, "SubsPlease", false).await?,
-    ))
+    format!("https://subsplease.org/api/?{params}")
+}
+
+pub async fn subsplease(q: &str) -> Found {
+    let v = fetch_json(&subsplease_url(q), 5, "SubsPlease", false).await?;
+    Ok(subsplease_parse(&v))
 }
 
 /// The number after `xl=` in a magnet, the exact length; 0 if absent.
@@ -416,10 +431,11 @@ fn subsplease_parse(v: &Value) -> Vec<TorrentResult> {
 
 // ---------------------------------------------------------------- BitTorrented
 
-pub async fn bittorrented(q: &str) -> Found {
-    // Shorter queries match half the index; the site refuses them anyway.
+/// None for a query too short to send: shorter ones match half the index,
+/// and the site refuses them anyway.
+fn bittorrented_url(q: &str) -> Option<String> {
     if q.chars().count() < 3 {
-        return Ok(vec![]);
+        return None;
     }
     let params = query(&[
         ("q", q),
@@ -428,7 +444,15 @@ pub async fn bittorrented(q: &str) -> Found {
         ("sortBy", "seeders"),
         ("sortOrder", "desc"),
     ]);
-    let url = format!("https://bittorrented.com/api/search/torrents?{params}");
+    Some(format!(
+        "https://bittorrented.com/api/search/torrents?{params}"
+    ))
+}
+
+pub async fn bittorrented(q: &str) -> Found {
+    let Some(url) = bittorrented_url(q) else {
+        return Ok(vec![]);
+    };
     Ok(bittorrented_parse(
         &fetch_json(&url, 1, "BitTorrented", true).await?,
     ))
