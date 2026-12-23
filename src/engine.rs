@@ -6,9 +6,9 @@
 
 use crate::config;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent,
-    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
-    dht::DhtPersistenceConfig,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig, generate_azereus_style,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -81,34 +81,39 @@ impl Engine {
     /// Start the session in `download_dir`, restoring every torrent from the last run.
     pub async fn start(download_dir: PathBuf) -> Result<Self, Error> {
         // Our own subfolder, so the Node build's queue.json and seeds.json are never touched.
-        let state = config::data_dir().join("rs");
+        Self::start_in(download_dir, config::data_dir().join("rs")).await
+    }
+
+    async fn start_in(download_dir: PathBuf, state: PathBuf) -> Result<Self, Error> {
         std::fs::create_dir_all(&download_dir)?;
-        let session = Session::new_with_opts(
-            download_dir.clone(),
-            SessionOptions {
-                persistence: Some(SessionPersistenceConfig::Json {
-                    folder: Some(state.join("session")),
-                }),
-                fastresume: true,
-                // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
-                // the rest of our state so TORLINK_STATE_DIR and uninstalling cover it.
-                dht: Some(DhtSessionConfig {
-                    persistence: Some(DhtPersistenceConfig {
-                        config_filename: Some(state.join("dht.json")),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                // librqbit's default listener is TCP only; uTP reaches far more peers.
-                listen: Some(ListenerOptions {
-                    mode: ListenerMode::TcpAndUtp,
-                    ..Default::default()
-                }),
-                disable_local_service_discovery: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+        let session = match Session::new_with_opts(download_dir.clone(), opts(&state)).await {
+            Ok(s) => s,
+            // One bad entry in librqbit's session.json fails the whole start. Set the folder
+            // aside and start empty, rather than locking the user out; put it back if that
+            // was not the cause, so an unrelated failure never moves their torrents.
+            Err(e) => {
+                let live = state.join("session");
+                let bad = state.join(format!("session.bad-{}", now_ms() / 1000));
+                if std::fs::rename(&live, &bad).is_err() {
+                    return Err(e.into());
+                }
+                match Session::new_with_opts(download_dir.clone(), opts(&state)).await {
+                    Ok(s) => {
+                        // Printed before the TUI takes the screen, so it is in the scrollback.
+                        eprintln!(
+                            "torlink: could not restore torrents ({e:#}); old state kept in {}",
+                            bad.display()
+                        );
+                        s
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_dir_all(&live);
+                        let _ = std::fs::rename(&bad, &live);
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
         let history_file = state.join("history.json");
         let history = std::fs::read(&history_file)
             .ok()
@@ -159,13 +164,23 @@ impl Engine {
             trackers: (!trackers.is_empty()).then(|| trackers.to_vec()),
             ..Default::default()
         };
-        let handle =
-            tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
-                .await
-                .map_err(|_| "no peer sent the torrent's details within 5 minutes")??
-                .into_handle()
-                .ok_or("torrent was not added")?;
-        Ok(handle.info_hash().as_string())
+        let res = tokio::time::timeout(METADATA_TIMEOUT, self.session.add_torrent(add, Some(opts)))
+            .await
+            .map_err(|_| "no peer sent the torrent's details within 5 minutes")??;
+        let added = matches!(res, AddTorrentResponse::Added(..));
+        let hash = res
+            .into_handle()
+            .ok_or("torrent was not added")?
+            .info_hash()
+            .as_string();
+        if added {
+            // Counts as finishing in front of us even if it completes before the next tick.
+            self.incomplete
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hash.clone());
+        }
+        Ok(hash)
     }
 
     fn handle(&self, id: usize) -> Result<Arc<ManagedTorrent>, Error> {
@@ -220,18 +235,14 @@ impl Engine {
         save_history(&self.history_file, &h);
     }
 
-    /// History gets a torrent when it finishes in front of us: seen incomplete this run,
-    /// complete now. Seeds restored at startup never re-enter, so a forget sticks.
+    /// History gets a torrent when it finishes in front of us: added or seen downloading
+    /// this run, seeding now. Seeds restored at startup never re-enter, so a forget sticks.
     fn record_finished(&self, items: &[Item]) {
         let mut incomplete = self.incomplete.lock().unwrap_or_else(|e| e.into_inner());
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for i in items {
-            if i.total_bytes == 0 || i.done_bytes < i.total_bytes {
-                incomplete.insert(i.info_hash.clone());
-                continue;
-            }
-            if !incomplete.remove(&i.info_hash) {
+            if !finished_now(&mut incomplete, i) {
                 continue;
             }
             let dir = self
@@ -239,9 +250,8 @@ impl Engine {
                 .get(TorrentIdOrHash::Id(i.id))
                 .map(|t| t.output_folder().to_path_buf())
                 .unwrap_or_else(|| self.default_dir.clone());
-            h.retain(|x| x.info_hash != i.info_hash);
-            h.insert(
-                0,
+            push_history(
+                &mut h,
                 HistoryItem {
                     info_hash: i.info_hash.clone(),
                     name: i.name.clone(),
@@ -253,13 +263,81 @@ impl Engine {
             changed = true;
         }
         if changed {
-            h.truncate(HISTORY_CAP);
             save_history(&self.history_file, &h);
         }
     }
 
     pub async fn stop(&self) {
         self.session.stop().await;
+    }
+}
+
+fn opts(state: &Path) -> SessionOptions {
+    let v = |s: &str| s.parse::<u8>().unwrap_or(0).min(63);
+    SessionOptions {
+        persistence: Some(SessionPersistenceConfig::Json {
+            folder: Some(state.join("session")),
+        }),
+        fastresume: true,
+        // librqbit keeps the DHT routing table in ~/.cache by default; keep it with
+        // the rest of our state so TORLINK_STATE_DIR and uninstalling cover it.
+        dht: Some(DhtSessionConfig {
+            persistence: Some(DhtPersistenceConfig {
+                config_filename: Some(state.join("dht.json")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        // librqbit's default listener is TCP only; uTP reaches far more peers.
+        listen: Some(ListenerOptions {
+            mode: ListenerMode::TcpAndUtp,
+            ..Default::default()
+        }),
+        disable_local_service_discovery: true,
+        // Announce as torlink, not rqbit: -TK0100- style peer id and a matching user agent.
+        peer_id: Some(generate_azereus_style(
+            *b"TK",
+            (
+                v(env!("CARGO_PKG_VERSION_MAJOR")),
+                v(env!("CARGO_PKG_VERSION_MINOR")),
+                v(env!("CARGO_PKG_VERSION_PATCH")),
+                0,
+            ),
+        )),
+        client_name_and_version: Some(format!("torlink/{}", env!("CARGO_PKG_VERSION"))),
+        ..Default::default()
+    }
+}
+
+/// Whether `i` finished in front of us: added or seen downloading this run, seeding now.
+/// Judged on state, not bytes: while a restored seed is rechecked its byte count climbs
+/// from zero, and that must not put a forgotten seed back into history.
+fn finished_now(incomplete: &mut HashSet<String>, i: &Item) -> bool {
+    match i.state {
+        State::Downloading => {
+            incomplete.insert(i.info_hash.clone());
+            false
+        }
+        State::Seeding => incomplete.remove(&i.info_hash),
+        _ => false,
+    }
+}
+
+/// Newest first, one entry per hash, at most HISTORY_CAP.
+fn push_history(h: &mut Vec<HistoryItem>, item: HistoryItem) {
+    h.retain(|x| x.info_hash != item.info_hash);
+    h.insert(0, item);
+    h.truncate(HISTORY_CAP);
+}
+
+fn state_of(state: &TorrentStatsState, error: bool, finished: bool) -> State {
+    match (state, error, finished) {
+        (_, true, _) | (TorrentStatsState::Error, ..) => State::Failed,
+        (TorrentStatsState::Paused, ..) => State::Paused,
+        (TorrentStatsState::Initializing { paused: true }, ..) => State::Paused,
+        (TorrentStatsState::Initializing { .. }, ..) => State::Starting,
+        (TorrentStatsState::Live, _, true) => State::Seeding,
+        (TorrentStatsState::Live, _, false) => State::Downloading,
     }
 }
 
@@ -273,14 +351,7 @@ fn save_history(path: &Path, items: &[HistoryItem]) {
 fn item(id: usize, t: &ManagedTorrent) -> Item {
     let s = t.stats();
     let live = s.live.as_ref();
-    let state = match (&s.state, s.error.is_some(), s.finished) {
-        (_, true, _) | (TorrentStatsState::Error, ..) => State::Failed,
-        (TorrentStatsState::Paused, ..) => State::Paused,
-        (TorrentStatsState::Initializing { paused: true }, ..) => State::Paused,
-        (TorrentStatsState::Initializing { .. }, ..) => State::Starting,
-        (TorrentStatsState::Live, _, true) => State::Seeding,
-        (TorrentStatsState::Live, _, false) => State::Downloading,
-    };
+    let state = state_of(&s.state, s.error.is_some(), s.finished);
     Item {
         id,
         info_hash: t.info_hash().as_string(),
@@ -305,15 +376,133 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn it(hash: &str, state: State) -> Item {
+        Item {
+            id: 0,
+            info_hash: hash.into(),
+            name: hash.into(),
+            state,
+            done_bytes: 0,
+            total_bytes: 0,
+            uploaded_bytes: 0,
+            down_speed: 0.0,
+            up_speed: 0.0,
+            peers: 0,
+            eta_secs: None,
+            error: None,
+        }
+    }
+
+    fn hist(hash: &str) -> HistoryItem {
+        HistoryItem {
+            info_hash: hash.into(),
+            name: hash.into(),
+            dir: "/d".into(),
+            size_bytes: 1,
+            finished_at: 1,
+        }
+    }
+
+    #[test]
+    fn state_mapping() {
+        use TorrentStatsState as S;
+        let init = |paused| S::Initializing { paused };
+        assert_eq!(
+            state_of(&S::Live, true, true),
+            State::Failed,
+            "an error wins"
+        );
+        assert_eq!(state_of(&S::Error, false, false), State::Failed);
+        assert_eq!(state_of(&S::Paused, false, true), State::Paused);
+        assert_eq!(state_of(&init(true), false, false), State::Paused);
+        assert_eq!(state_of(&init(false), false, false), State::Starting);
+        assert_eq!(state_of(&S::Live, false, true), State::Seeding);
+        assert_eq!(state_of(&S::Live, false, false), State::Downloading);
+    }
+
+    #[test]
+    fn only_torrents_finishing_in_front_of_us_enter_history() {
+        let mut inc = HashSet::new();
+        // A restored seed being rechecked, then seeding: not new, so a forget sticks.
+        assert!(!finished_now(&mut inc, &it("seed", State::Starting)));
+        assert!(!finished_now(&mut inc, &it("seed", State::Seeding)));
+
+        // Downloading, paused, resumed, then done: recorded exactly once.
+        assert!(!finished_now(&mut inc, &it("dl", State::Downloading)));
+        assert!(!finished_now(&mut inc, &it("dl", State::Paused)));
+        assert!(!finished_now(&mut inc, &it("dl", State::Failed)));
+        assert!(finished_now(&mut inc, &it("dl", State::Seeding)));
+        assert!(!finished_now(&mut inc, &it("dl", State::Seeding)));
+
+        // Added this run (add() marks it) and done before a tick saw it downloading.
+        inc.insert("fast".into());
+        assert!(finished_now(&mut inc, &it("fast", State::Seeding)));
+        assert!(inc.is_empty());
+    }
+
+    #[test]
+    fn history_is_newest_first_deduped_and_capped() {
+        let mut h = vec![];
+        for n in 0..HISTORY_CAP + 5 {
+            push_history(&mut h, hist(&n.to_string()));
+        }
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h[0].info_hash, (HISTORY_CAP + 4).to_string());
+        push_history(&mut h, hist("10"));
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h[0].info_hash, "10");
+        assert_eq!(h.iter().filter(|x| x.info_hash == "10").count(), 1);
+    }
+
+    /// Offline: a real session in a temp dir, no torrents, so nothing touches the network
+    /// beyond DHT bootstrap running in the background.
+    #[tokio::test]
+    async fn history_persists_and_corrupt_session_is_set_aside() {
+        let root = std::env::temp_dir().join(format!("torlink-engine-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("session")).unwrap();
+        std::fs::write(state.join("session/session.json"), "{torn").unwrap();
+        let file = state.join("history.json");
+        let saved = vec![hist("a"), hist("b"), hist("c")];
+        config::write_json_atomic(&file, &serde_json::to_value(&saved).unwrap()).unwrap();
+
+        let e = Engine::start_in(root.join("dl"), state.clone())
+            .await
+            .unwrap();
+        let aside: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(|d| d.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("session.bad-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "corrupt session kept aside: {aside:?}");
+        assert_eq!(
+            std::fs::read_to_string(state.join(&aside[0]).join("session.json")).unwrap(),
+            "{torn"
+        );
+        assert!(e.items().is_empty());
+        assert_eq!(e.history(), saved);
+
+        let on_disk = || -> Vec<HistoryItem> {
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        e.forget_history("b");
+        assert_eq!(on_disk(), vec![hist("a"), hist("c")]);
+        e.clear_history();
+        assert!(e.history().is_empty() && on_disk().is_empty());
+        e.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Real network: `cargo test -- --ignored live_download`. Downloads part of
     /// Sintel (Blender, CC-BY), pauses, resumes and removes it with its files.
     #[tokio::test]
     #[ignore]
     async fn live_download() {
         let root = std::env::temp_dir().join(format!("torlink-engine-{}", std::process::id()));
-        // SAFETY: only this test sets the variable, before any thread reads it.
-        unsafe { std::env::set_var("TORLINK_STATE_DIR", root.join("state")) };
-        let engine = Engine::start(root.join("dl")).await.unwrap();
+        let engine = Engine::start_in(root.join("dl"), root.join("state"))
+            .await
+            .unwrap();
         let magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=wss%3A%2F%2Ftracker.webtorrent.dev";
         let hash = engine.add(magnet, None, &[]).await.unwrap();
         assert_eq!(hash, "08ada5a7a6183aae1e09d831df6748d566095a10");
