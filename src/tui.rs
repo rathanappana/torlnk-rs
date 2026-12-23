@@ -609,7 +609,9 @@ impl App {
                 self.add(magnets, Some(expand(&text)));
             }
             PromptKind::DefaultFolder if !text.is_empty() => {
+                // Saved for every later run, so it must not depend on today's working folder.
                 let dir = expand(&text);
+                let dir = std::path::absolute(&dir).unwrap_or(dir);
                 if dir == self.cfg.download_dir {
                     return;
                 }
@@ -955,7 +957,7 @@ pub fn parse_input(input: &str) -> Option<String> {
 }
 
 fn expand(p: &str) -> PathBuf {
-    match p.strip_prefix("~/") {
+    match p.strip_prefix("~/").or((p == "~").then_some("")) {
         Some(rest) => std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default()
