@@ -1,0 +1,12 @@
+[package]
+name = "torlink"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Terminal torrent finder and downloader (Rust port of torlink)"
+
+[[bin]]
+name = "torlnk"
+path = "src/main.rs"
+
+[dependencies]
