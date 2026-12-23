@@ -132,3 +132,18 @@ publish.
   described: bump `pkgver`, `updpkgsums`, and regenerate `.SRCINFO`.
 - Still in place: `torlnk update` refuses binaries under `/usr/bin`,
   which keeps a future distro package in charge of its own file.
+
+## D9. Linux and macOS only
+
+- Windows support is dropped.
+  - Nobody on the project uses it.
+  - Its CI leg failed `cargo test` in ways that could not be debugged
+    without a Windows machine.
+  - Every Windows-only branch was code that nobody ran.
+- Removed:
+  - the Windows CI leg and release target
+  - the AppData folder layout and the USERPROFILE home lookup
+  - the `.exe` asset name
+  - the rename-aside swap in `torlnk update`
+- To bring it back, restore those from history, then fix the failing
+  tests on a real Windows machine first.

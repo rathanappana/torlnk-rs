@@ -2,7 +2,7 @@
 //! Cargo.toml. With the placeholder URL both are off.
 //!
 //! Releases come from .github/workflows/release.yml, which attaches one raw
-//! binary per platform, named `torlnk-<target>` (`.exe` on Windows).
+//! binary per platform, named `torlnk-<target>`.
 
 use crate::config;
 use serde_json::Value;
@@ -114,7 +114,7 @@ fn parse_release(json: &str, repo: &str, asset: &str) -> Result<Release, Error> 
 }
 
 fn asset_name() -> String {
-    format!("torlnk-{TARGET}{}", std::env::consts::EXE_SUFFIX)
+    format!("torlnk-{TARGET}")
 }
 
 /// The TUI's once-a-day check. Some(tag) when a newer release is out. Never errors:
@@ -236,20 +236,8 @@ fn temp_beside(exe: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
     Ok((opts.open(&new)?, new))
 }
 
-/// Rename `new` over `exe`: atomic, and allowed while `exe` runs. Windows will not
-/// replace a running .exe but will rename it, so the old one steps aside first,
-/// and comes back if the swap fails.
+/// Rename `new` over `exe`: atomic, and allowed while `exe` runs.
 fn swap(new: &Path, exe: &Path) -> std::io::Result<()> {
-    if cfg!(windows) {
-        let old = exe.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(exe, &old)?;
-        if let Err(e) = std::fs::rename(new, exe) {
-            let _ = std::fs::rename(&old, exe);
-            return Err(e);
-        }
-        return Ok(());
-    }
     std::fs::rename(new, exe)
 }
 
