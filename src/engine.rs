@@ -113,10 +113,6 @@ impl Engine {
         })
     }
 
-    pub fn default_dir(&self) -> &Path {
-        &self.default_dir
-    }
-
     /// Add a magnet link, an http(s) .torrent URL or a local .torrent path.
     /// `dir` sends it somewhere other than the default folder.
     pub async fn add(
@@ -188,7 +184,7 @@ impl Engine {
     pub fn items(&self) -> Vec<Item> {
         let mut items: Vec<Item> = self
             .session
-            .with_torrents(|it| it.map(|(id, t)| item(id, &t)).collect());
+            .with_torrents(|it| it.map(|(id, t)| item(id, t)).collect());
         items.sort_by_key(|i| i.id);
         self.record_finished(&items);
         items
