@@ -16,16 +16,31 @@ torlnk
 
 ## Update
 
-There is no auto-update and no update check: torlink never phones home.
-To update, pull and reinstall:
-
 ```sh
-git pull
-cargo install --path .
-torlnk --version
+torlnk update
 ```
 
-Your downloads, seeds and settings carry over.
+This replaces the binary with the latest GitHub release for your
+platform. If the release has no prebuilt binary for you, it prints the
+`cargo install --git … --force` line to run instead. Your downloads,
+seeds and settings carry over.
+
+At most once a day, the TUI checks the latest release tag on GitHub and
+shows a one-line notice when a newer one is out. The check sends nothing
+about you or your torrents. To turn it off, do either of these:
+
+- set `"updateCheck": false` in `config.json`
+- set `TORLINK_NO_UPDATE_CHECK=1`
+
+### For maintainers
+
+- The public repo URL lives in one place: `repository` in `Cargo.toml`.
+  While it is the `OWNER` placeholder, the update check and
+  `torlnk update` are both off.
+- To publish a release, bump `version` in `Cargo.toml`, commit, and push
+  a matching tag (`git tag v0.2.0 && git push --tags`).
+- `.github/workflows/release.yml` then attaches `torlnk-<target>`
+  binaries for Linux (x86_64, arm64), macOS (arm64, x86_64) and Windows.
 
 ## Uninstall
 
@@ -41,7 +56,7 @@ Your downloads, seeds and settings carry over.
 
    | What | Linux | macOS |
    | --- | --- | --- |
-   | Engine state: queue, seeds, history, DHT table | `~/.local/share/torlink/rs` | `~/Library/Application Support/torlink/rs` |
+   | Engine state: queue, seeds, history, DHT table, update-check stamp | `~/.local/share/torlink/rs` | `~/Library/Application Support/torlink/rs` |
    | Settings (`config.json`) | `~/.config/torlink` | `~/Library/Preferences/torlink` |
    | Your downloads | `~/Downloads/torlink`, or the folder you chose with `o` | same |
 
