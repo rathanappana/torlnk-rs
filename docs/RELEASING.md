@@ -5,8 +5,8 @@
 - A **tag** is a name pinned to one commit, such as `v0.2.0`. It marks
   "this exact code is version 0.2.0".
 - Pushing a tag starts `.github/workflows/release.yml`. That workflow
-  compiles torlnk on GitHub's machines for five systems: Linux x86/ARM,
-  macOS Apple silicon/Intel, and Windows. These are the **prebuilt
+  compiles torlnk on GitHub's machines for four systems: Linux x86/ARM
+  and macOS Apple silicon/Intel. These are the **prebuilt
   binaries**.
 - The workflow attaches each binary, plus a `.sha256` checksum, to a
   GitHub Release page for that tag.
@@ -46,7 +46,7 @@ Run these from a clean `main` where CI is green.
    git push origin main v0.2.0
    ```
 6. **Watch the run** in the Actions tab. The release appears only after
-   all five builds pass.
+   all four builds pass.
 7. **Optional, crates.io:**
    ```sh
    cargo publish --dry-run && cargo publish
